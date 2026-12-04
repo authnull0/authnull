@@ -35,6 +35,11 @@ images are pulled from `docker-repo-public.authnull.com`.
 | `log-service` | `log-service:1.0.0` | 9255 | Audit / access logs |
 | `cassandra` | `cassandra:3.11` | 9042 | Temporal keyspace storage |
 | `cassandra-init` | `cassandra:3.11` | — | One-shot: creates the `temporal` keyspace |
+| `fluent-bit-outputs-init` | `busybox:1.36` | — | One-shot: leaves a placeholder SIEM output so fluent-bit can start on a fresh install |
+| `fluent-bit` | `fluent/fluent-bit:4.0.14` | — | SIEM delivery: buffers security events on disk and sends them to each tenant's SIEM (Settings → Logs Config) |
+
+Every published port is bound to `127.0.0.1`: host nginx is the only way in (80/443), and
+ProxySQL, on the same VM, reaches `authn-service` on `127.0.0.1:2882`. fluent-bit publishes nothing.
 
 All containers join the `authnull` bridge network (`10.250.0.0/24`). Start order is enforced
 with health checks: `postgres` + `redis` healthy → `did-schema-init` completes →
@@ -45,7 +50,8 @@ Container names follow `COMPOSE_PROJECT_NAME` from `.env` (`onprem-<service>-1`)
 
 ## Prerequisites
 
-- Linux VM with Docker Engine and the Docker Compose v2 plugin
+- Linux VM with Docker Engine and the Docker Compose v2 plugin. Size: at least **4 vCPU and 8 GB RAM**
+  (Cassandra alone takes several GB), plus room to build ProxySQL if Database PAM runs here
 - nginx installed on the host (it proxies to `127.0.0.1:<port>`)
 - For domain mode: DNS A records for the main and tenant hostnames, ports 80/443 open, and `certbot`
 - Network access to `docker-repo-public.authnull.com`
@@ -105,7 +111,11 @@ creates an empty **directory** with that name and push silently stops working. C
 - `MFA_PUSH_ALLOW_UNSIGNED`: empty or unparseable means signatures are **enforced**.
 - `MFA_PUSH_RISK_ENABLED`: leave it `false` until about a week of activity has accumulated.
 - `ORG_DISCOVERY_ENABLED`: an email-to-org lookup that is off by default because it allows account enumeration.
-- `TRUSTED_PROXIES`: set this to the nginx address(es), or client IPs will show as the proxy.
+- `TRUSTED_PROXIES`: the addresses allowed to set `X-Forwarded-For`. Host nginx reaches the containers
+  through the docker network gateway, `10.250.0.1` (the default in `.env`); add any proxy in front of
+  nginx. Wrong, and every client IP in logs, lockouts and alerts is the proxy's.
+- `AUTHNULL_DB_PROXY_ADDRESS`: `private` (default) hands people and apps the database agent's private
+  address in connection strings and "Connect your app"; `public` its public one.
 
 ## Running
 
@@ -184,6 +194,14 @@ the backend reads the org from the second label of `default.<org>.<domain>`. Map
 VM (DNS or hosts file), set `DOMAIN_URL` / `TENANT_BASE_DOMAIN` to match, and uncomment the
 tenant origin in the CORS map.
 
+On a private network without DNS this is the mode to use (fill block **B** in `.env`). Two things to
+know:
+
+- Tenant sign-in needs the name `default.<org>.<something>` to reach the VM: add it to DNS, or to the
+  hosts file of every machine that signs in.
+- Browsers allow passkeys (WebAuthn) only over HTTPS on a domain, so passkey sign-in and enrolment do not
+  work in this mode. Push MFA and TOTP do.
+
 ### Routing summary
 
 | Path | Upstream |
@@ -197,6 +215,33 @@ tenant origin in the CORS map.
 | `/console/` | `authnull-service` `/api/v1/dbconsole/` |
 | `/okta/` | `authnull-service` `/authentication/okta/` |
 | `/api/v1/`, `/pam/`, `/ad/`, `/authentication/` | `authnull-service` (8080) |
+
+## Database PAM (agent and ProxySQL)
+
+Database logins go through ProxySQL, AuthNull's build of it, which asks `authn-service` to decide
+each one (MFA, approvals, policies); the database agent discovers databases and roles, manages their
+passwords and applies policies. Neither is in this compose file: install both on the AuthNull VM
+(ProxySQL reaches `authn-service` on `127.0.0.1:2882`).
+
+1. In the console, **Databases → Install Database Agent** and download `db.env` (it carries this
+   install's credential).
+2. On the VM, run the Linux installer, `run_agent.sh` (windows-endpoint repo, `on-prem` branch,
+   `agent/linux-build/`), and paste `db.env` when asked. It downloads the agent, **builds ProxySQL from
+   the `on-prem` branch** (so the VM needs build tools and access to GitHub, and the build takes a
+   while), and asks for each database server: type, host, port, and the agent's login and password.
+3. On each database server, create the agent's login. Name it **`authnull_agent`**: AuthNull never
+   offers that name for password management or flags it as a risk, so its password stays the one in
+   the agent's configuration.
+   - MySQL: see the database-agent README (`CREATE USER`, `PROCESS`, `CONNECTION_ADMIN`, `SELECT` on
+     `mysql.*`, and `ALL ... WITH GRANT OPTION` on each managed database), host = the AuthNull VM.
+   - PostgreSQL: `CREATEROLE`, `CONNECT` on each managed database, and `SELECT` on
+     `pg_hba_file_rules` / `EXECUTE` on `pg_hba_file_rules()` for the direct-access check.
+4. Lock the managed roles to the proxy, so nobody can log in to the database directly and skip MFA:
+   `pg_hba.conf` lines the installer prints (`+authnull_managed` from the proxy only, then reject);
+   on MySQL, accounts whose host is the AuthNull VM (**Agents → Direct access** lists the `RENAME
+   USER` statements for any that are not).
+5. TLS: service accounts must connect over TLS (`sslmode=require`; MySQL `--ssl-mode=REQUIRED` and the
+   clear-text plugin). Sample code for applications: authnull-service `docs/samples/db-app-access/`.
 
 ## Security notes
 
