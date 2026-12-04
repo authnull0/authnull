@@ -216,6 +216,25 @@ know:
 | `/okta/` | `authnull-service` `/authentication/okta/` |
 | `/api/v1/`, `/pam/`, `/ad/`, `/authentication/` | `authnull-service` (8080) |
 
+## Credential vault
+
+Managed database passwords, service-account secrets and other credentials are kept in the vault. It
+needs no separate install: each organisation's vault is created with the organisation. Choose where it
+keeps values in `.env` **before the first start**:
+
+- `VAULT_BACKEND=builtin` (default): in each org's database, AES-256-GCM, under a key derived from
+  `ENCRYPTION_KEY`. **`ENCRYPTION_KEY` is the vault's master key**: back it up with `.env`; lost or
+  changed, every vaulted password is unreadable and each managed database login has to be reset by hand.
+- `VAULT_BACKEND=hashicorp`: in your HashiCorp Vault or OpenBao. Set `VAULT_ADDR`, an AppRole
+  (`VAULT_APPROLE_ROLE_ID`, and `VAULT_APPROLE_SECRET_ID` or `VAULT_APPROLE_SECRET_ID_FILE`), and if
+  needed `VAULT_CACERT`, `VAULT_NAMESPACE`, `VAULT_KV_MOUNT` (default `secret`, KV version 2),
+  `VAULT_KV_PREFIX` (default `authnull`), `VAULT_APPROLE_MOUNT` (default `approle`). The AppRole's
+  policy needs create, read, update and delete on `<mount>/data/<prefix>/*` and `<mount>/metadata/<prefix>/*`.
+  The service refuses to start if the vault cannot be reached, rather than write secrets elsewhere.
+
+Switching later is possible: new values go to the new backend and older ones are still read from where
+they were written (so keep `ENCRYPTION_KEY` either way).
+
 ## Database PAM (agent and ProxySQL)
 
 Database logins go through ProxySQL, AuthNull's build of it, which asks `authn-service` to decide

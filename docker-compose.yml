@@ -420,6 +420,19 @@ services:
       # Which agent address people and apps get for the database proxy: "private" for an install on
       # the customer's own network (people and apps share the agents' network), "public", or empty.
       AUTHNULL_DB_PROXY_ADDRESS: ${AUTHNULL_DB_PROXY_ADDRESS:-}
+      # Credential vault: where managed passwords and other secrets are kept. Empty or "builtin": in each
+      # org's database, encrypted under a key derived from ENCRYPTION_KEY. "hashicorp": the customer's
+      # HashiCorp Vault or OpenBao (KV v2, AppRole).
+      VAULT_BACKEND: ${VAULT_BACKEND:-builtin}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_NAMESPACE: ${VAULT_NAMESPACE:-}
+      VAULT_CACERT: ${VAULT_CACERT:-}
+      VAULT_KV_MOUNT: ${VAULT_KV_MOUNT:-}
+      VAULT_KV_PREFIX: ${VAULT_KV_PREFIX:-}
+      VAULT_APPROLE_MOUNT: ${VAULT_APPROLE_MOUNT:-}
+      VAULT_APPROLE_ROLE_ID: ${VAULT_APPROLE_ROLE_ID:-}
+      VAULT_APPROLE_SECRET_ID: ${VAULT_APPROLE_SECRET_ID:-}
+      VAULT_APPROLE_SECRET_ID_FILE: ${VAULT_APPROLE_SECRET_ID_FILE:-}
       # SIEM delivery through fluent-bit (below): events to its HTTP input, one output file per tenant
       # in the shared volume, then a reload.
       FLUENTBIT_URL: http://fluent-bit:9880
