@@ -35,6 +35,11 @@ images are pulled from `docker-repo-public.authnull.com`.
 | `log-service` | `log-service:1.0.0` | 9255 | Audit / access logs |
 | `cassandra` | `cassandra:3.11` | 9042 | Temporal keyspace storage |
 | `cassandra-init` | `cassandra:3.11` | — | One-shot: creates the `temporal` keyspace |
+| `fluent-bit-outputs-init` | `busybox:1.36` | — | One-shot: leaves a placeholder SIEM output so fluent-bit can start on a fresh install |
+| `fluent-bit` | `fluent/fluent-bit:4.0.14` | — | SIEM delivery: buffers security events on disk and sends them to each tenant's SIEM (Settings → Logs Config) |
+
+Every published port is bound to `127.0.0.1`: host nginx is the only way in (80/443), and
+ProxySQL, on the same VM, reaches `authn-service` on `127.0.0.1:2882`. fluent-bit publishes nothing.
 
 All containers join the `authnull` bridge network (`10.250.0.0/24`). Start order is enforced
 with health checks: `postgres` + `redis` healthy → `did-schema-init` completes →
@@ -45,7 +50,8 @@ Container names follow `COMPOSE_PROJECT_NAME` from `.env` (`onprem-<service>-1`)
 
 ## Prerequisites
 
-- Linux VM with Docker Engine and the Docker Compose v2 plugin
+- Linux VM with Docker Engine and the Docker Compose v2 plugin. Size: at least **4 vCPU and 8 GB RAM**
+  (Cassandra alone takes several GB), more if the database agent and ProxySQL also run on it
 - nginx installed on the host (it proxies to `127.0.0.1:<port>`)
 - For domain mode: DNS A records for the main and tenant hostnames, ports 80/443 open, and `certbot`
 - Network access to `docker-repo-public.authnull.com`
@@ -68,12 +74,12 @@ grep -n -A1 '\[REQUIRED\]' .env
 |---|---|
 | `DB_USER` / `POSTGRES_USER` | Any username for the bundled Postgres. Both must be identical |
 | `DB_PASSWORD` / `POSTGRES_PASSWORD` | Any strong password. Both must be identical |
-| `ORG_NAME` | The org's short name, e.g. `acme`. It's used in `default.<org>.<domain>` |
+| `ORG_NAME` | The org's short name, e.g. `acme`. It's used in `default.<org>.<domain>`, and must be the organisation name you sign up with |
 | URL block A **or** B | Uncomment one: **A** for domain + HTTPS, **B** for bare IP. Sets `SYSTEM_URL`, `DOMAIN_URL`, `TENANT_BASE_DOMAIN`, `SSC_*`, `CLIENT_URL`, `ROOT_URL`, `AUTHNULL_LOGOUT_URL`, `WEBAUTHN_*` |
 | `JWT_SECRET`, `INTERNAL_API_KEY`, `REDIS_PASSWORD` | `openssl rand -hex 32` |
 | `TOTP_ENCRYPTION_KEY` | `openssl rand -hex 32` (64 hex chars) |
 | `ENCRYPTION_KEY` | `openssl rand -hex 16` (exactly 32 hex chars) |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_PASSWORD` | The customer's mail relay, used for verification and invite emails |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, `SMTP_PASSWORD` | The customer's mail relay, used for verification and invite emails. **Required:** provisioning stops if the welcome email cannot be sent |
 
 Never change `ENCRYPTION_KEY` or `TOTP_ENCRYPTION_KEY` after the first start. A changed key
 doesn't fail loudly: stored data silently becomes unreadable and users are locked out of MFA.
@@ -105,7 +111,11 @@ creates an empty **directory** with that name and push silently stops working. C
 - `MFA_PUSH_ALLOW_UNSIGNED`: empty or unparseable means signatures are **enforced**.
 - `MFA_PUSH_RISK_ENABLED`: leave it `false` until about a week of activity has accumulated.
 - `ORG_DISCOVERY_ENABLED`: an email-to-org lookup that is off by default because it allows account enumeration.
-- `TRUSTED_PROXIES`: set this to the nginx address(es), or client IPs will show as the proxy.
+- `TRUSTED_PROXIES`: the addresses allowed to set `X-Forwarded-For`. Host nginx reaches the containers
+  through the docker network gateway, `10.250.0.1` (the default in `.env`); add any proxy in front of
+  nginx. Wrong, and every client IP in logs, lockouts and alerts is the proxy's.
+- `AUTHNULL_DB_PROXY_ADDRESS`: `private` (default) hands people and apps the database agent's private
+  address in connection strings and "Connect your app"; `public` its public one.
 
 ## Running
 
@@ -128,6 +138,25 @@ docker compose down
 ```
 
 `docker compose down -v` also deletes all data volumes (Postgres, Redis, recordings, uploads).
+
+### First sign-up
+
+1. Open port 80 (and 443 in domain mode) on the VM's firewall, e.g. `sudo ufw allow 80/tcp`.
+2. Sign up at `SYSTEM_URL` with the organisation name in `ORG_NAME`, and verify the email.
+3. Within about 5 minutes `authnull-service` provisions the org's database and emails the admin.
+   `docker compose logs authnull-service | grep provisioning` shows progress; it stops if SMTP fails.
+4. The new org starts with AuthNull as its MFA provider (Settings → MFA).
+
+If you later change the access mode (IP ↔ domain) or the domain, update the tenant's site URL to the
+new `default.<org>.<…>` name, or tenant sign-in fails:
+
+```bash
+docker compose exec postgres psql -U "$DB_USER" -d <org> \
+  -c "UPDATE did.tenants SET site_url = 'default.<org>.<new domain>'"
+```
+
+Behind another TLS proxy (a load balancer or a jump host in front of host nginx), add its address to
+`TRUSTED_PROXIES` and have it pass `X-Forwarded-Proto: https`.
 
 ## Database
 
@@ -184,6 +213,14 @@ the backend reads the org from the second label of `default.<org>.<domain>`. Map
 VM (DNS or hosts file), set `DOMAIN_URL` / `TENANT_BASE_DOMAIN` to match, and uncomment the
 tenant origin in the CORS map.
 
+On a private network without DNS this is the mode to use (fill block **B** in `.env`). Two things to
+know:
+
+- Tenant sign-in needs the name `default.<org>.<something>` to reach the VM: add it to DNS, or to the
+  hosts file of every machine that signs in.
+- Browsers allow passkeys (WebAuthn) only over HTTPS on a domain, so passkey sign-in and enrolment do not
+  work in this mode. Push MFA and TOTP do.
+
 ### Routing summary
 
 | Path | Upstream |
@@ -198,14 +235,48 @@ tenant origin in the CORS map.
 | `/okta/` | `authnull-service` `/authentication/okta/` |
 | `/api/v1/`, `/pam/`, `/ad/`, `/authentication/` | `authnull-service` (8080) |
 
+## Credential vault
+
+Managed database passwords, service-account secrets and other credentials are kept in the vault. It
+needs no separate install: each organisation's vault is created with the organisation. Choose where it
+keeps values in `.env` **before the first start**:
+
+- `VAULT_BACKEND=builtin` (default): in each org's database, AES-256-GCM, under a key derived from
+  `ENCRYPTION_KEY`. **`ENCRYPTION_KEY` is the vault's master key**: back it up with `.env`; lost or
+  changed, every vaulted password is unreadable and each managed database login has to be reset by hand.
+- `VAULT_BACKEND=hashicorp`: in your HashiCorp Vault or OpenBao. Set `VAULT_ADDR`, an AppRole
+  (`VAULT_APPROLE_ROLE_ID`, and `VAULT_APPROLE_SECRET_ID` or `VAULT_APPROLE_SECRET_ID_FILE`), and if
+  needed `VAULT_CACERT`, `VAULT_NAMESPACE`, `VAULT_KV_MOUNT` (default `secret`, KV version 2),
+  `VAULT_KV_PREFIX` (default `authnull`), `VAULT_APPROLE_MOUNT` (default `approle`). The AppRole's
+  policy needs create, read, update and delete on `<mount>/data/<prefix>/*` and `<mount>/metadata/<prefix>/*`.
+  The service refuses to start if the vault cannot be reached, rather than write secrets elsewhere.
+
+Switching later is possible: new values go to the new backend and older ones are still read from where
+they were written (so keep `ENCRYPTION_KEY` either way).
+
+## Database PAM (agent and ProxySQL)
+
+This bundle is the AuthNull containers only. The database agent and ProxySQL are not in it: they are
+installed from the AuthNull console, like any other agent.
+
+1. In the console, **Databases → Install Database Agent**: download `db.env` and run the install
+   command it shows on the machine that will run the agent and ProxySQL. If that is this VM,
+   ProxySQL reaches `authn-service` on `127.0.0.1:2882`.
+2. The installer asks for each database server (PostgreSQL or MySQL, host, port, the agent's login)
+   and prints what to run on that server: the agent's account and grants, and for PostgreSQL the
+   `pg_hba.conf` lines that let only the proxy log in as the roles AuthNull manages. Name the
+   agent's login **`authnull_agent`**: AuthNull never offers that name for password management or
+   flags it as a risk.
+3. **Agents → Direct access** in the console then shows whether each server is protected.
+
+Updating this bundle never touches the agent or ProxySQL; they are updated from the console.
+
 ## Security notes
 
 - The committed `.env` is a blank template. Never commit a filled-in copy. Keep real values in
   the deployed copy on the VM, or in `.env.prod` (gitignored).
-- Every port is published on **all interfaces**, including 5432, 6379, 9042, 6066, 2882, 9255
-  and 9291. Docker bypasses `ufw`, so these are reachable from the network even with a host
-  firewall. With nginx in front, change the mappings to `"127.0.0.1:PORT:PORT"` so only 80/443
-  are public.
+- Every published port is bound to `127.0.0.1`. Docker bypasses `ufw`, so keep it that way: do not
+  change a mapping to `0.0.0.0` or a bare `PORT:PORT`. Only nginx's 80/443 should be reachable.
 - Never commit `secrets/` or any `*-service-account.json`. A Firebase key can't be scoped down.
 
 ## Known gaps
@@ -215,7 +286,7 @@ tenant origin in the CORS map.
 - `RISK_API_INTERNAL` points at `aipolicyagent`, and `authnull-service` points at `ssi-service`.
   Neither service is defined in this compose file.
 - The header comments in `docker-compose.yml` mention `--profile ssi/authn`, a Bitnami Postgres
-  image and loopback-only ports. None of these match the current file: no profiles are defined,
-  Postgres is `postgres:16-alpine`, and ports are bound publicly.
+  image. These do not match the current file: no profiles are defined, and Postgres is
+  `postgres:16-alpine`.
 - `.env` has MinIO and AWS recording values, but no MinIO service or wiring exists here.
 - Migration `012` is absent from the sequence. It is a numbering gap, not a missing step.

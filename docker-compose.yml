@@ -66,6 +66,10 @@ volumes:
   auth-log-volume:
   cassandra-data:
   es-data:
+  # SIEM delivery (fluent-bit): the per-tenant outputs authnull-service writes, and the on-disk
+  # buffer events wait in while a SIEM is unreachable.
+  siem-outputs:
+  fluent-bit-buffer:
 
 services:
 
@@ -76,7 +80,7 @@ services:
     <<: *restart
     image: postgres:16-alpine
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     environment:
       POSTGRES_USER: ${DB_USER}
       POSTGRES_DB: ${DB_NAME}
@@ -192,7 +196,7 @@ services:
     <<: *restart
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes
     environment:
       REDIS_REPLICATION_MODE: master
@@ -217,7 +221,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/authnz:1.0.0
     ports:
-      - "6066:6066"
+      - "127.0.0.1:6066:6066"
     environment:
       SERVER_PORT: "6066"
       # Postgres config
@@ -249,7 +253,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/authn-service:2.0.0
     ports:
-      - "2882:2882"
+      - "127.0.0.1:2882:2882"
     environment:
       # Postgres config
       DB_HOST: ${DB_HOST}
@@ -346,7 +350,7 @@ services:
       did-schema-init:
         condition: service_completed_successfully
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       DB_HOST: ${DB_HOST}
       DB_PORT: ${DB_PORT}
@@ -413,6 +417,27 @@ services:
       # Comma-separated ingress CIDRs. Unset means gin trusts NO proxy, so c.ClientIP()
       # returns the socket peer instead of a client-supplied X-Forwarded-For entry.
       TRUSTED_PROXIES: ${TRUSTED_PROXIES}
+      # Which agent address people and apps get for the database proxy: "private" for an install on
+      # the customer's own network (people and apps share the agents' network), "public", or empty.
+      AUTHNULL_DB_PROXY_ADDRESS: ${AUTHNULL_DB_PROXY_ADDRESS:-}
+      # Credential vault: where managed passwords and other secrets are kept. Empty or "builtin": in each
+      # org's database, encrypted under a key derived from ENCRYPTION_KEY. "hashicorp": the customer's
+      # HashiCorp Vault or OpenBao (KV v2, AppRole).
+      VAULT_BACKEND: ${VAULT_BACKEND:-builtin}
+      VAULT_ADDR: ${VAULT_ADDR:-}
+      VAULT_NAMESPACE: ${VAULT_NAMESPACE:-}
+      VAULT_CACERT: ${VAULT_CACERT:-}
+      VAULT_KV_MOUNT: ${VAULT_KV_MOUNT:-}
+      VAULT_KV_PREFIX: ${VAULT_KV_PREFIX:-}
+      VAULT_APPROLE_MOUNT: ${VAULT_APPROLE_MOUNT:-}
+      VAULT_APPROLE_ROLE_ID: ${VAULT_APPROLE_ROLE_ID:-}
+      VAULT_APPROLE_SECRET_ID: ${VAULT_APPROLE_SECRET_ID:-}
+      VAULT_APPROLE_SECRET_ID_FILE: ${VAULT_APPROLE_SECRET_ID_FILE:-}
+      # SIEM delivery through fluent-bit (below): events to its HTTP input, one output file per tenant
+      # in the shared volume, then a reload.
+      FLUENTBIT_URL: http://fluent-bit:9880
+      FLUENTBIT_RELOAD_URL: http://fluent-bit:2020/api/v2/reload
+      SIEM_OUTPUTS_DIR: /var/authnull/siem-outputs
       # Challenge lifetime. 60s to match the DC sensor's mfa_timeout_seconds exactly.
       # Raising this WITHOUT raising the sensor and gateway timeouts means the app shows a
       # countdown longer than the login will actually wait — the user approves and the
@@ -517,6 +542,7 @@ services:
       - authnull-logs:/var/log/authnull
       - authnull-uploads:/var/authnull/uploads
       - authnull-recordings:/var/authnull/recordings
+      - siem-outputs:/var/authnull/siem-outputs
       # Firebase service account for push MFA, read-only.
       #
       # A bind-mounted FILE, not the inline JSON in .env: .env is committed in this repo, and a
@@ -544,7 +570,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/authnull-admin-ui:2.0.0
     ports:
-      - "5173:3000"
+      - "127.0.0.1:5173:3000"
     environment:
       #REACT_APP_ENV: ${ENV}
       REACT_APP_API_URL: ${SYSTEM_URL}
@@ -571,7 +597,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/self-service:onprem
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       SERVER_PORT: "3000"
       REACT_APP_BASE_URL: ${SYSTEM_URL}
@@ -593,7 +619,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/secret-management-service:1.0.0
     ports:
-      - "9291:9291"
+      - "127.0.0.1:9291:9291"
     environment:
       SERVER_PORT: "9291"
       # Postgres config
@@ -613,7 +639,7 @@ services:
     <<: *restart
     image: docker-repo-public.authnull.com/log-service:1.0.0
     ports:
-      - "9255:9255"
+      - "127.0.0.1:9255:9255"
     environment:
       SERVER_PORT: "9255"
       IPINFO_TOKEN: ${IPINFO_TOKEN}
@@ -637,7 +663,7 @@ services:
     <<: *restart
     image: cassandra:3.11
     ports:
-      - "9042:9042"
+      - "127.0.0.1:9042:9042"
     environment:
       CASSANDRA_CLUSTER_NAME: temporal
       CASSANDRA_DC: datacenter1
@@ -674,6 +700,38 @@ services:
       - authnull
 
 
+  # ---------------------------------------------------------------------------
+  # fluent-bit -- SIEM delivery.
+  #
+  # authnull-service posts security events to fluent-bit:9880 and writes one output file per tenant
+  # (Settings > Logs Config) into the siem-outputs volume, then calls the reload API on
+  # fluent-bit:2020. Neither port is published: stack network only.
+  # ---------------------------------------------------------------------------
+  # An empty outputs directory makes fluent-bit refuse to start ("no match ... aborting"), and on a
+  # fresh install authnull-service has not written one yet. This leaves a comment-only file until it has.
+  fluent-bit-outputs-init:
+    image: busybox:1.36
+    command:
+      - sh
+      - -c
+      - 'ls /outputs/*.conf >/dev/null 2>&1 || printf "# No SIEM outputs yet. authnull-service writes one file per tenant here from Logs Config.\n" > /outputs/00-placeholder.conf'
+    volumes:
+      - siem-outputs:/outputs
+    network_mode: none
+
+  fluent-bit:
+    image: fluent/fluent-bit:4.0.14
+    <<: *restart
+    depends_on:
+      fluent-bit-outputs-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - siem-outputs:/fluent-bit/etc/outputs:ro
+      - fluent-bit-buffer:/buffer
+    networks:
+      - authnull
+
 # =============================================================================
 # STILL OPEN — decide and edit yourself:
 #
@@ -686,10 +744,6 @@ services:
 # 3. SSC_SIGNIN_URL, CLIENT_URL, SSC_BASE_URL, AUTHNULL_LOGOUT_URL and ROOT_URL
 #    are NOT in .env yet. All must point at THIS deployment, or the UI has no
 #    working sign-in / logout target.
-#
-# 4. 8080, 3000 and 5173 are still published on all interfaces (UI / API).
-#    If a reverse proxy on this VM fronts them, change these to
-#    "127.0.0.1:PORT:PORT" too so only the proxy (80/443) is public.
 #
 # 5. authn-service KAFKA_BROKERS is hardcoded to an AuthNull-internal IP, and
 #    RISK_API_INTERNAL points at aipolicyagent, which is not defined here.
