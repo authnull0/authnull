@@ -420,6 +420,11 @@ services:
       # Which agent address people and apps get for the database proxy: "private" for an install on
       # the customer's own network (people and apps share the agents' network), "public", or empty.
       AUTHNULL_DB_PROXY_ADDRESS: ${AUTHNULL_DB_PROXY_ADDRESS:-}
+      # Database service accounts: "jwt" issues signed access tokens that carry the application and
+      # the address they were issued to, checked by authn-service at the database login (a token
+      # copied to another machine is refused). Both images in this bundle support it. "opaque": the
+      # older random tokens.
+      AUTHNULL_SA_TOKEN_FORMAT: ${AUTHNULL_SA_TOKEN_FORMAT:-jwt}
       # Credential vault: where managed passwords and other secrets are kept. Empty or "builtin": in each
       # org's database, encrypted under a key derived from ENCRYPTION_KEY. "hashicorp": the customer's
       # HashiCorp Vault or OpenBao (KV v2, AppRole).

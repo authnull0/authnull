@@ -39,7 +39,9 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 083: a network device's RADIUS secret and TACACS+ key (AuthNull AAA).
                     'radius_device_secret',
                     -- 097: an AuthNull user's device password, as its NT hash (AuthNull AAA MS-CHAPv2).
-                    'network_device_password'));
+                    'network_device_password',
+                    -- 128: an org's key signing database service-account access tokens.
+                    'db_token_signing_key'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check

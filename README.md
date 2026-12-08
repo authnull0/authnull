@@ -185,6 +185,13 @@ volumes kept as backups and are not mounted.
 
 nginx runs on the host, not in compose. Pick one config:
 
+### Domain, with TLS ended in front of this VM
+
+When a load balancer or another proxy holds the certificate and forwards plain HTTP to this VM, use
+`nginx/nginx-ip.conf` (it serves HTTP) with the domain values in `.env` (block A), add the
+`https://` main and tenant origins to its CORS map, put the proxy's address in `TRUSTED_PROXIES`,
+and have it send `X-Forwarded-Proto: https`.
+
 ### Domain + HTTPS (`nginx/nginx.conf`)
 
 Serves the main site (`SYSTEM_URL` host) and the tenant site (`default.<org>.<domain>`).
@@ -270,6 +277,24 @@ installed from the AuthNull console, like any other agent.
 3. **Agents → Direct access** in the console then shows whether each server is protected.
 
 Updating this bundle never touches the agent or ProxySQL; they are updated from the console.
+
+### Service accounts (applications reaching databases)
+
+An application logs in through the proxy as a service account (`<role>,svc:<account>`), with a
+15-minute access token from `https://<SYSTEM_URL host>/api/v1/database/oauth/token` as its password.
+In the console: create the service account (an owner is required; new accounts have no long-lived
+secret), add the **application** (the app team's public key, or a client secret) with its
+**allowed hosts** -- the addresses it runs on -- and a policy that allows it without MFA. The
+account's **Connect your app** shows the settings and code for the app team.
+
+With `AUTHNULL_SA_TOKEN_FORMAT=jwt` (the default here) tokens are signed and carry the application
+and the address they were issued to; the database login must come from that same address, and it
+must be one of the application's allowed hosts. So the app server must reach the token URL and the
+proxy **from the same address**: an outbound web proxy (`HTTPS_PROXY`) or NAT that differs between
+the two makes every login fail ("token issued to X used from Y" in authn-service's log). TLS is
+required (`sslmode=require`; MySQL `--ssl-mode=REQUIRED` and the clear-text password plugin). To
+verify the proxy as well, copy `/var/lib/proxysql/proxysql-ca.pem` from the agent machine to the app
+server and use `sslmode=verify-ca` with `sslrootcert` pointing at it.
 
 ## Security notes
 
