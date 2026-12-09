@@ -446,6 +446,10 @@ services:
       # copied to another machine is refused). Both images in this bundle support it. "opaque": the
       # older random tokens.
       AUTHNULL_SA_TOKEN_FORMAT: ${AUTHNULL_SA_TOKEN_FORMAT:-jwt}
+      # Database session recordings: statements kept in AuthNull this many days, and moved to the
+      # organisation's bucket (Settings > Recording storage) once past its hot window.
+      DB_RECORDING_RETENTION_DAYS: ${DB_RECORDING_RETENTION_DAYS:-90}
+      DB_RECORDING_ARCHIVE_ENABLED: ${DB_RECORDING_ARCHIVE_ENABLED:-true}
       # Credential vault: where managed passwords and other secrets are kept. Empty or "builtin": in each
       # org's database, encrypted under a key derived from ENCRYPTION_KEY. "hashicorp": the customer's
       # HashiCorp Vault or OpenBao (KV v2, AppRole).
