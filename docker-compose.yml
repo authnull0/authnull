@@ -341,6 +341,9 @@ services:
       # Answer login checks only from callers with a credential (ProxySQL's, issued in db.env).
       # Off by default; see .env before turning it on.
       AUTHN_REQUIRE_CALLER_AUTH: ${AUTHN_REQUIRE_CALLER_AUTH:-false}
+      # A person whose risk turns high (repeated refused pushes) stays high until an administrator
+      # resets it, and the administrators get a Security alert. "false": it clears after an hour.
+      AUTHN_RISK_HOLD_HIGH: ${AUTHN_RISK_HOLD_HIGH:-true}
     volumes:
       - auth-log-volume:/logs
     networks:
