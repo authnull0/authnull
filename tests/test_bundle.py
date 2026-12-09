@@ -108,5 +108,27 @@ class CallerAuth(unittest.TestCase):
         self.assertRegex(text, r"(?m)^AUTHN_REQUIRE_CALLER_AUTH=(false)?$")
 
 
+class Recordings(unittest.TestCase):
+    """Database session recordings: how long they stay, and moving them to the organisation's bucket
+    (authnull-service recording_archive.go, migration 131). The settings must reach authnull-service,
+    and the migrations it reads must ship, or a fresh install fails on the new columns."""
+
+    def test_settings_reach_authnull_service(self):
+        env = load_compose()["services"]["authnull-service"].get("environment") or {}
+        self.assertEqual(env.get("DB_RECORDING_RETENTION_DAYS"), "${DB_RECORDING_RETENTION_DAYS:-90}")
+        self.assertEqual(env.get("DB_RECORDING_ARCHIVE_ENABLED"), "${DB_RECORDING_ARCHIVE_ENABLED:-true}")
+
+    def test_env_documents_them(self):
+        with open(os.path.join(HERE, ".env")) as f:
+            text = f.read()
+        self.assertRegex(text, r"(?m)^DB_RECORDING_RETENTION_DAYS=\d*$")
+        self.assertRegex(text, r"(?m)^DB_RECORDING_ARCHIVE_ENABLED=(true|false)$")
+
+    def test_migrations_ship(self):
+        names = os.listdir(os.path.join(HERE, "db-init", "migrations"))
+        for want in ("130_policy_requests_database.sql", "131_db_recordings_archive.sql"):
+            self.assertIn(want, names)
+
+
 if __name__ == "__main__":
     unittest.main()
