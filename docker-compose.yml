@@ -338,6 +338,9 @@ services:
       # aipolicyagent is NOT defined in this file. If it does not run here, risk scoring must fail
       # explicitly rather than silently degrade -- see the open question in the plan.
       RISK_API_INTERNAL: http://aipolicyagent:8002/api/v1/ai
+      # Answer login checks only from callers with a credential (ProxySQL's, issued in db.env).
+      # Off by default; see .env before turning it on.
+      AUTHN_REQUIRE_CALLER_AUTH: ${AUTHN_REQUIRE_CALLER_AUTH:-false}
     volumes:
       - auth-log-volume:/logs
     networks:
