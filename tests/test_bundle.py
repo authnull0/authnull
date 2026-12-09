@@ -90,5 +90,23 @@ class FluentBitReload(unittest.TestCase):
                         "storage.path is not on a volume, so a restart loses the buffer")
 
 
+class CallerAuth(unittest.TestCase):
+    """authn-service answers ProxySQL's login checks. With AUTHN_REQUIRE_CALLER_AUTH=true it answers
+    only callers with a credential (ProxySQL's, from db.env); otherwise anyone who reaches it can ask,
+    and trigger push prompts at any user. compose lists authn-service's environment one variable at a
+    time, so a setting it does not list never reaches the container, whatever .env says."""
+
+    def test_the_setting_reaches_authn_service(self):
+        env = load_compose()["services"]["authn-service"].get("environment") or {}
+        self.assertIn("AUTHN_REQUIRE_CALLER_AUTH", env)
+        self.assertEqual(env["AUTHN_REQUIRE_CALLER_AUTH"], "${AUTHN_REQUIRE_CALLER_AUTH:-false}",
+                         "off unless .env turns it on")
+
+    def test_env_documents_it(self):
+        with open(os.path.join(HERE, ".env")) as f:
+            text = f.read()
+        self.assertRegex(text, r"(?m)^AUTHN_REQUIRE_CALLER_AUTH=(false)?$")
+
+
 if __name__ == "__main__":
     unittest.main()
