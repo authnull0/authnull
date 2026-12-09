@@ -45,6 +45,15 @@ name: authnull
 x-restart: &restart
   restart: unless-stopped
 
+# Shared log rotation, on every service:  logging: *logging
+# Docker otherwise keeps a container's output forever: fluent-bit retrying an unreachable SIEM
+# logs every second and once filled 3.7 GB in two weeks. At most 150 MB per service.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
 networks:
   authnull:
     # Explicit name so the Docker network is "authnull", not "authnull_authnull".
@@ -77,6 +86,7 @@ services:
   # Postgres
   # ---------------------------------------------------------------------------
   postgres:
+    logging: *logging
     <<: *restart
     image: postgres:16-alpine
     ports:
@@ -113,6 +123,7 @@ services:
   # Runs to completion and stays exited; re-running `up` is safe.
   # ---------------------------------------------------------------------------
   did-schema-init:
+    logging: *logging
     image: postgres:16-alpine
     restart: "no"
     depends_on:
@@ -193,6 +204,7 @@ services:
   # Redis
   # ---------------------------------------------------------------------------
   redis:
+    logging: *logging
     <<: *restart
     image: redis:7-alpine
     ports:
@@ -218,6 +230,7 @@ services:
   # Authnz — token validation sidecar
   # ---------------------------------------------------------------------------
   authnz:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/authnz:1.0.0
     ports:
@@ -250,6 +263,7 @@ services:
   # authn-service — full auth engine  (--profile authn)
   # ---------------------------------------------------------------------------
   authn-service:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/authn-service:2.0.0
     ports:
@@ -333,6 +347,7 @@ services:
   # authnull-service — consolidated backend
   # ---------------------------------------------------------------------------
   authnull-service:
+    logging: *logging
     <<: *restart
     build:
       context: .
@@ -572,6 +587,7 @@ services:
   # ui — React admin console
   # ---------------------------------------------------------------------------
   did-react:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/authnull-admin-ui:2.0.0
     ports:
@@ -599,6 +615,7 @@ services:
         condition: service_healthy
 
   self-service-console:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/self-service:onprem
     ports:
@@ -621,6 +638,7 @@ services:
         condition: service_healthy
 
   secret-management-service:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/secret-management-service:1.0.0
     ports:
@@ -641,6 +659,7 @@ services:
       - authnull
 
   log-service:
+    logging: *logging
     <<: *restart
     image: docker-repo-public.authnull.com/log-service:1.0.0
     ports:
@@ -665,6 +684,7 @@ services:
 
 
   cassandra:
+    logging: *logging
     <<: *restart
     image: cassandra:3.11
     ports:
@@ -688,6 +708,7 @@ services:
       - authnull
 
   cassandra-init:
+    logging: *logging
     image: cassandra:3.11
     depends_on:
       cassandra:
@@ -715,6 +736,7 @@ services:
   # An empty outputs directory makes fluent-bit refuse to start ("no match ... aborting"), and on a
   # fresh install authnull-service has not written one yet. This leaves a comment-only file until it has.
   fluent-bit-outputs-init:
+    logging: *logging
     image: busybox:1.36
     command:
       - sh
@@ -725,6 +747,7 @@ services:
     network_mode: none
 
   fluent-bit:
+    logging: *logging
     image: fluent/fluent-bit:4.0.14
     <<: *restart
     depends_on:

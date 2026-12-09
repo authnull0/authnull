@@ -1,0 +1,94 @@
+"""Static checks on the bundle's docker-compose.yml and fluent-bit.conf. No docker needed.
+
+    python3 -m unittest discover -s tests
+"""
+import os
+import re
+import unittest
+
+import yaml
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def load_compose():
+    with open(os.path.join(HERE, "docker-compose.yml")) as f:
+        return yaml.safe_load(f)
+
+
+def fluent_bit_service_section():
+    """The [SERVICE] keys of fluent-bit.conf, lower-cased."""
+    keys = {}
+    section = None
+    with open(os.path.join(HERE, "fluent-bit", "fluent-bit.conf")) as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^\[(\w+)\]$", line)
+            if m:
+                section = m.group(1).upper()
+                continue
+            if section == "SERVICE":
+                k, _, v = line.partition(" ")
+                keys[k.lower()] = v.strip()
+    return keys
+
+
+def size_in_mb(s):
+    m = re.fullmatch(r"(\d+)([kmg])", str(s).strip().lower())
+    if not m:
+        return None
+    n, unit = int(m.group(1)), m.group(2)
+    return {"k": n / 1024, "m": n, "g": n * 1024}[unit]
+
+
+class LogRotation(unittest.TestCase):
+    """Docker keeps a container's stdout forever unless told otherwise: a service that logs every
+    second (Fluent Bit retrying an unreachable SIEM) fills the disk. Every service rotates its
+    log, and keeps a bounded amount."""
+
+    def test_every_service_rotates_its_log(self):
+        services = load_compose()["services"]
+        for name, svc in services.items():
+            with self.subTest(service=name):
+                logging = svc.get("logging") or {}
+                self.assertEqual(logging.get("driver", "json-file"), "json-file", "logging driver")
+                opts = logging.get("options") or {}
+                size = size_in_mb(opts.get("max-size"))
+                self.assertIsNotNone(size, "logging.options.max-size is not set")
+                files = int(opts.get("max-file", 1))
+                self.assertLessEqual(size * files, 500, "more than 500 MB of logs kept")
+
+
+class FluentBitReload(unittest.TestCase):
+    """authnull-service rewrites a tenant's output and asks Fluent Bit to reload. A reload waits for
+    pending tasks to flush, and an output retrying an unreachable SIEM never does: without a timeout
+    the reload hangs, and no tenant's Logs Config change takes effect again. The timeout makes Fluent
+    Bit exit; Docker restarts it with the new config, and the on-disk buffer keeps the events
+    (tests/fluent-bit-reload.sh shows it end to end)."""
+
+    def test_reload_has_a_timeout(self):
+        keys = fluent_bit_service_section()
+        self.assertEqual(keys.get("hot_reload", "").lower(), "on")
+        timeout = keys.get("hot_reload.timeout")
+        self.assertIsNotNone(timeout, "Hot_Reload.Timeout is not set: a reload can hang forever")
+        self.assertTrue(10 <= int(timeout) <= 120, "Hot_Reload.Timeout %s is not 10-120 seconds" % timeout)
+
+    def test_fluent_bit_is_restarted_after_the_timeout(self):
+        svc = load_compose()["services"]["fluent-bit"]
+        self.assertIn(svc.get("restart"), ("unless-stopped", "always", "on-failure"))
+
+    def test_events_are_buffered_on_disk(self):
+        # A restart must not lose what was waiting for the SIEM.
+        keys = fluent_bit_service_section()
+        self.assertTrue(keys.get("storage.path"), "storage.path is not set")
+        with open(os.path.join(HERE, "fluent-bit", "fluent-bit.conf")) as f:
+            self.assertRegex(f.read(), r"(?m)^\s*storage\.type\s+filesystem\s*$")
+        volumes = load_compose()["services"]["fluent-bit"].get("volumes", [])
+        self.assertTrue(any(str(v).endswith(":" + keys["storage.path"]) for v in volumes),
+                        "storage.path is not on a volume, so a restart loses the buffer")
+
+
+if __name__ == "__main__":
+    unittest.main()
