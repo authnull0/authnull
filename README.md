@@ -296,6 +296,29 @@ required (`sslmode=require`; MySQL `--ssl-mode=REQUIRED` and the clear-text pass
 verify the proxy as well, copy `/var/lib/proxysql/proxysql-ca.pem` from the agent machine to the app
 server and use `sslmode=verify-ca` with `sslrootcert` pointing at it.
 
+## SIEM delivery (fluent-bit)
+
+authnull-service writes one output file per tenant from Settings → Logs Config and asks fluent-bit
+to reload. Events wait on disk (`fluent-bit-buffer`) until the tenant's SIEM accepts them.
+
+- **A SIEM that is down does not block changes.** A reload waits for pending events to flush, and
+  events for an unreachable SIEM never do. After `Hot_Reload.Timeout` (30 s) fluent-bit exits;
+  Docker restarts it with the new outputs, and the buffered events go out after the restart. In
+  `docker compose ps`, a restart count rising after a Logs Config change is this.
+- Check the SIEM's host and port from this VM before saving them in Logs Config.
+
+## Logs
+
+Every container's log rotates: at most 3 files of 50 MB each (`x-logging` in
+`docker-compose.yml`). Read them with `docker compose logs <service>`.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests   # static checks on docker-compose.yml and fluent-bit.conf
+tests/fluent-bit-reload.sh              # needs docker: a reload with an unreachable SIEM
+```
+
 ## Security notes
 
 - The committed `.env` is a blank template. Never commit a filled-in copy. Keep real values in
