@@ -108,5 +108,19 @@ class CallerAuth(unittest.TestCase):
         self.assertRegex(text, r"(?m)^AUTHN_REQUIRE_CALLER_AUTH=(false)?$")
 
 
+class RiskHold(unittest.TestCase):
+    """authn-service keeps a person's high risk until an administrator resets it
+    (AUTHN_RISK_HOLD_HIGH, on unless "false"). The setting must reach the container, and .env says
+    what it does, so an install can choose the old one-hour expiry."""
+
+    def test_the_setting_reaches_authn_service(self):
+        env = load_compose()["services"]["authn-service"].get("environment") or {}
+        self.assertEqual(env.get("AUTHN_RISK_HOLD_HIGH"), "${AUTHN_RISK_HOLD_HIGH:-true}")
+
+    def test_env_documents_it(self):
+        with open(os.path.join(HERE, ".env")) as f:
+            self.assertRegex(f.read(), r"(?m)^AUTHN_RISK_HOLD_HIGH=(true|false)$")
+
+
 if __name__ == "__main__":
     unittest.main()
