@@ -174,9 +174,52 @@ Behind another TLS proxy (a load balancer or a jump host in front of host nginx)
 
 ### Adding a migration
 
-Add `db-init/migrations/NNN_description.sql` with the next number. There is no ledger table, so
-every statement **must be idempotent** (`CREATE ... IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`,
-guarded `DO $$ ... $$` blocks). The file is replayed against every database on every `up`.
+`db-init/migrations` is a copy of `db-init/migrations` in authnull-service (branch `on-prem`), and
+must match the image this bundle runs. Copy new or changed files from there, then regenerate the
+schema a fresh install loads:
+
+```bash
+scripts/regen-schema.sh          # rewrites db-init/01_schema.sql (dump + every migration)
+python3 -m unittest discover -s tests
+```
+
+There is no ledger table, so every statement **must be idempotent** (`CREATE ... IF NOT EXISTS`,
+`ADD COLUMN IF NOT EXISTS`, guarded `DO $$ ... $$` blocks). The file is replayed against every
+database on every `up`, including databases that already hold data the migration's earlier
+versions did not expect (a CHECK list must keep every value ever written).
+
+### Upgrading an existing install
+
+New migrations reach existing databases on the next `up`; no tenant is re-created and no data is
+touched.
+
+1. Replace `db-init/` with the new bundle's (it is mounted from this directory, not the image).
+2. `docker compose pull && docker compose up -d`.
+3. `docker compose logs did-schema-init` must end without an error. It stops at the first failing
+   migration and `authnull-service` does not start until it succeeds; the last
+   `migrations: NNN -> <db>` line names the one that failed.
+
+If you created or altered tables by hand to work around a missing migration, drop what the
+migration creates first so it is recreated with the right columns. For the AAA tables of
+migration 097, in the master and each org database:
+
+```sql
+DROP TABLE IF EXISTS did.aaa_password_failures;   -- failed-login counters only; nothing is lost
+```
+
+A column added by hand (`did.aaa_device_settings.push_only`) can stay: the migration skips it.
+
+### Versions that go together
+
+| Component | Version |
+| --- | --- |
+| This bundle's migrations | 001 to 133, from authnull-service `on-prem` @ `bbd5a254` |
+| `authnull-service:1.0.0` | built 2026-12-18 from `on-prem` @ `bbd5a254`, `sha256:f090fbdbc02e1e81a32cc2629655408115446fd9f8e4f502050d67ef0e896825` |
+| authnull-aaa (RADIUS/TACACS+ server) | radius-bridge `radius-doauthnv4` @ `8ed1ad3`, published 2026-12-18 (windows-endpoint `radius` @ `bbb17e5`) |
+
+The `1.0.0` tag is rebuilt in place, so a later pull can bring a newer image than these migrations.
+Check `docker image inspect docker-repo-public.authnull.com/authnull-service:1.0.0 --format
+'{{index .RepoDigests 0}}'` against the digest above.
 
 Volumes: Postgres data lives in `pgdata`. `postgres-data` and `postgres-bitnami-data` are older
 volumes kept as backups and are not mounted.
@@ -315,7 +358,7 @@ Every container's log rotates: at most 3 files of 50 MB each (`x-logging` in
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests   # static checks on docker-compose.yml and fluent-bit.conf
+python3 -m unittest discover -s tests   # static checks: docker-compose.yml, fluent-bit.conf, db-init
 tests/fluent-bit-reload.sh              # needs docker: a reload with an unreachable SIEM
 ```
 

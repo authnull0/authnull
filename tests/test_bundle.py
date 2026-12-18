@@ -130,5 +130,38 @@ class Recordings(unittest.TestCase):
             self.assertIn(want, names)
 
 
+
+class DbInitTest(unittest.TestCase):
+    """The migrations a fresh install and an upgrade get. A customer's db-init was older than the
+    authnull-service image it ran (no 097: push_only, aaa_password_failures), and an old 078/079
+    fails on replay in a database that has run a DB elevation -- did-schema-init stops at the first
+    failure, so every later migration was skipped."""
+
+    def migrations(self):
+        return sorted(n for n in os.listdir(os.path.join(HERE, "db-init", "migrations")) if n.endswith(".sql"))
+
+    def test_schema_is_regenerated(self):
+        import subprocess
+        r = subprocess.run([os.path.join(HERE, "scripts", "regen-schema.sh"), "--check"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_every_migration_is_in_the_schema(self):
+        with open(os.path.join(HERE, "db-init", "01_schema.sql")) as f:
+            schema = f.read()
+        missing = [n for n in self.migrations() if "\n-- %s\n" % n not in schema]
+        self.assertEqual(missing, [], "not in db-init/01_schema.sql: run scripts/regen-schema.sh")
+
+    def test_the_newest_migrations_ship(self):
+        for want in ("097_radius_authnull_passwords.sql", "132_ad_computers.sql", "133_resource_group_members.sql"):
+            self.assertIn(want, self.migrations())
+
+    def test_job_kinds_replay_after_an_elevation(self):
+        for name in ("078_db_roles.sql", "079_db_policy_roles.sql"):
+            with open(os.path.join(HERE, "db-init", "migrations", name)) as f:
+                sql = f.read()
+            self.assertIn("'elevate'", sql, name)
+            self.assertIn("'unelevate'", sql, name)
+
 if __name__ == "__main__":
     unittest.main()

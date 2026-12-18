@@ -44,6 +44,7 @@ CREATE INDEX IF NOT EXISTS db_roles_tenant ON did.db_roles (org_id, tenant_id, d
 ALTER TABLE did.db_agent_jobs ADD COLUMN IF NOT EXISTS payload jsonb;
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
-    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role'));
+    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
+                    'elevate', 'unelevate'));
 -- (All kinds, also those added later: migrations replay on every start, and a narrower list here
 -- would fail against rows of a later kind.)

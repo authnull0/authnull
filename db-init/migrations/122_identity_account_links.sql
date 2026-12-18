@@ -3,7 +3,7 @@
 -- A person's AuthNull identity is their platform user (did.users), anchored on the email
 -- they were onboarded with -- the one their phone is enrolled under. Their directory
 -- accounts (did.ad_users: AD and Entra) can carry other names and emails
--- ("CORP\jsmith", jsmith@corp.example for john.smith@example.com). Before this table the
+-- ("AUTHNULL\satyam", satyam@authnull.lab for sathyam@authnull.com). Before this table the
 -- only connection was an equal email, so such a person got no push for their AD logons
 -- unless every policy named them as its IAM user.
 --

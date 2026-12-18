@@ -38,7 +38,10 @@ CREATE INDEX IF NOT EXISTS db_policy_roles_tenant ON did.db_policy_roles (org_id
 
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
-    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role'));
+    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
+                    'elevate', 'unelevate'));
+-- Every kind, those added later (092) included: migrations replay on every start, and a database
+-- that has run an elevation has 'elevate'/'unelevate' rows a narrower list would reject.
 
 -- The old queue is done: what it was waiting to do follows from the policies now.
 DO $$

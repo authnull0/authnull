@@ -7707,7 +7707,7 @@ ALTER TABLE ONLY did.account_group_rels
 -- changes, since postgres only runs this file on a first-boot empty volume. Each file is
 -- idempotent (IF NOT EXISTS / ON CONFLICT), so the replay after this is a no-op.
 --
--- Regenerate this section when a migration is added; do not edit it by hand.
+-- Regenerate this section when a migration is added (scripts/regen-schema.sh); do not edit it by hand.
 --
 
 -- The dump above empties search_path; migrations are written for the default one.
@@ -10560,7 +10560,11 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 076: a database role's password, current and staged.
                     'db_password', 'db_password_staged',
                     -- 083: a network device's RADIUS secret and TACACS+ key (AuthNull AAA).
-                    'radius_device_secret'));
+                    'radius_device_secret',
+                    -- 097: an AuthNull user's device password, as its NT hash (AuthNull AAA MS-CHAPv2).
+                    'network_device_password',
+                    -- 128: an org's key signing database service-account access tokens.
+                    'db_token_signing_key'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check
@@ -12040,7 +12044,8 @@ CREATE INDEX IF NOT EXISTS db_roles_tenant ON did.db_roles (org_id, tenant_id, d
 ALTER TABLE did.db_agent_jobs ADD COLUMN IF NOT EXISTS payload jsonb;
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
-    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role'));
+    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
+                    'elevate', 'unelevate'));
 -- (All kinds, also those added later: migrations replay on every start, and a narrower list here
 -- would fail against rows of a later kind.)
 
@@ -12088,7 +12093,10 @@ CREATE INDEX IF NOT EXISTS db_policy_roles_tenant ON did.db_policy_roles (org_id
 
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
-    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role'));
+    CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
+                    'elevate', 'unelevate'));
+-- Every kind, those added later (092) included: migrations replay on every start, and a database
+-- that has run an elevation has 'elevate'/'unelevate' rows a narrower list would reject.
 
 -- The old queue is done: what it was waiting to do follows from the policies now.
 DO $$
@@ -12724,6 +12732,1350 @@ ALTER TABLE did.db_access_log   ADD COLUMN IF NOT EXISTS decision_id text;
 ALTER TABLE did.auth_log        ADD COLUMN IF NOT EXISTS decision_id text;
 ALTER TABLE did.ca_decision_log ADD COLUMN IF NOT EXISTS related_decision_id text;
 CREATE INDEX IF NOT EXISTS ca_decision_log_related ON did.ca_decision_log (related_decision_id) WHERE related_decision_id IS NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- 094_users_unique_email_per_tenant.sql
+-- ----------------------------------------------------------------------------
+
+-- One AuthNull user per email address in a tenant: a unique index on
+-- did.users (domain_id, lower(email_address)).
+--
+-- Sign-in looks a user up by email. Two rows with one address in a tenant
+-- make that lookup ambiguous, so the index keeps new duplicates out.
+--
+-- Existing duplicates are not resolved here: deciding which row to keep is a
+-- person's job. When there are any, each is logged (tenant, address, user ids)
+-- and the index is skipped, so a deploy never fails on old data. Once they are
+-- cleaned up, the next start creates the index.
+--
+-- Rows with no address (NULL or '') are left out of the check and the index.
+--
+-- Migrations replay on every start: everything below is idempotent.
+
+DO $$
+DECLARE
+    r record;
+    found boolean := false;
+BEGIN
+    IF to_regclass('did.users') IS NULL THEN
+        RETURN;
+    END IF;
+    IF to_regclass('did.users_tenant_email_uniq') IS NOT NULL THEN
+        RETURN;
+    END IF;
+
+    FOR r IN
+        SELECT domain_id,
+               lower(email_address) AS email,
+               count(*) AS n,
+               string_agg(user_id::text, ', ' ORDER BY user_id) AS ids
+          FROM did.users
+         WHERE coalesce(email_address, '') <> ''
+         GROUP BY domain_id, lower(email_address)
+        HAVING count(*) > 1
+    LOOP
+        found := true;
+        RAISE WARNING 'did.users: % rows share the address % in tenant %: user ids %',
+            r.n, r.email, r.domain_id, r.ids;
+    END LOOP;
+
+    IF found THEN
+        RAISE WARNING 'did.users_tenant_email_uniq not created: remove the duplicate addresses listed above, then restart';
+        RETURN;
+    END IF;
+
+    CREATE UNIQUE INDEX users_tenant_email_uniq
+        ON did.users (domain_id, lower(email_address))
+     WHERE coalesce(email_address, '') <> '';
+EXCEPTION WHEN others THEN
+    RAISE WARNING 'did.users_tenant_email_uniq skipped: %', SQLERRM;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 095_idp_authnull_users.sql
+-- ----------------------------------------------------------------------------
+
+-- App sign-in for AuthNull users (did.users), beside Entra users (did.ad_users).
+--
+--   idp_login_sources.kind         gains 'authnull': the tenant's AuthNull users, on AuthNull's own
+--                                  password page. identity_source_id is 0 (no directory row), and
+--                                  a tenant has at most one.
+--   idp_app_assignments            gains principal type 'authnull_user': principal is a
+--                                  did.users.user_id, never an address.
+--   mfa_methods.last_step          the last TOTP time step accepted, so a console code works once
+--                                  (authn-service claims it after a code matches).
+--
+-- Lives in each org's database. Replayed on every start: idempotent. A check is replaced only when
+-- it does not already allow the new value, since re-adding one locks and re-reads the table. New
+-- checks are NOT VALID: they hold for every row written from now on, and a row an older build
+-- left behind never fails the deploy.
+
+-- Login sources. 057 declared the check inline, so it carries PostgreSQL's default name.
+DO $$
+BEGIN
+    IF to_regclass('did.idp_login_sources') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'idp_login_sources_kind_check'
+           AND conrelid = 'did.idp_login_sources'::regclass
+           AND pg_get_constraintdef(oid) LIKE '%authnull%') THEN
+        ALTER TABLE did.idp_login_sources DROP CONSTRAINT IF EXISTS idp_login_sources_kind_check;
+        ALTER TABLE did.idp_login_sources
+            ADD CONSTRAINT idp_login_sources_kind_check CHECK (kind IN ('entra', 'ad', 'authnull')) NOT VALID;
+    END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS idp_login_sources_one_authnull
+    ON did.idp_login_sources (org_id, tenant_id) WHERE kind = 'authnull';
+
+-- Assignments.
+DO $$
+BEGIN
+    IF to_regclass('did.idp_app_assignments') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM pg_constraint WHERE conname = 'idp_app_assignments_principal_type_check'
+           AND conrelid = 'did.idp_app_assignments'::regclass
+           AND pg_get_constraintdef(oid) LIKE '%authnull_user%') THEN
+        ALTER TABLE did.idp_app_assignments DROP CONSTRAINT IF EXISTS idp_app_assignments_principal_type_check;
+        ALTER TABLE did.idp_app_assignments
+            ADD CONSTRAINT idp_app_assignments_principal_type_check
+            CHECK (principal_type IN ('user', 'group', 'authnull_user')) NOT VALID;
+    END IF;
+END $$;
+
+-- Console TOTP replay protection.
+ALTER TABLE did.mfa_methods ADD COLUMN IF NOT EXISTS last_step bigint;
+
+-- ----------------------------------------------------------------------------
+-- 096_ssh_decisions_ca_decision_id.sql
+-- ----------------------------------------------------------------------------
+
+-- 096: link each SSH decision to its conditional access decision.
+--
+-- authn-service stores the engine's decisionId (did.ca_decision_log.id, the answer before any
+-- push) on the did.ssh_decisions row it writes, as 093 does for the database and auth logs. The
+-- SSH access log (/pam/ssh/accessLog) returns it as caDecisionId and filters by policy through
+-- it (policyId); decisionLog/list {"decisionId"} gives that sign-in's decisions.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.ssh_decisions ADD COLUMN IF NOT EXISTS ca_decision_id text;
+CREATE INDEX IF NOT EXISTS ssh_decisions_ca_decision ON did.ssh_decisions (org_id, ca_decision_id);
+
+-- ----------------------------------------------------------------------------
+-- 097_radius_authnull_passwords.sql
+-- ----------------------------------------------------------------------------
+
+-- AuthNull AAA: RADIUS without AD, AuthNull checks the password.
+--
+-- The AuthNull AAA server (authnull-aaa) asks authnull-service to check a login's password
+-- (POST /api/v1/aaa/password, the user's console password) or MS-CHAPv2 response
+-- (POST /api/v1/aaa/mschapv2, the user's device password), or whether a push-only device's login
+-- names an active user (POST /api/v1/aaa/user).
+--
+--   aaa_device_settings.push_only  the device's PAP / TACACS+ logins skip the password: the person
+--                                  must be an active AuthNull user and approve the push.
+--   aaa_password_failures          failed checks per user, for the lockout both routes share: 10
+--                                  failures within 15 minutes of the first answer "wrong" until the
+--                                  window ends. A right password deletes the row.
+--   aaa_device_password_meta       who set each live device password ('admin' in the console, 'user' in
+--                                  the self-service console) and when; deleted with it.
+--   aaa_tenant_settings            users_set_device_password: users may set their own device password in
+--                                  the self-service console. No row: on.
+--
+-- A device password is a vault secret (kind network_device_password, organisation level, account
+-- network-device-password:<tenant id>:<lower-case email>) whose plaintext is the NT hash (16 bytes), never the
+-- password. vault_secrets_kind_check is owned by 042_admin_account.sql; the new kind is added there.
+--
+-- Numbered 097, following 096_ssh_decisions_ca_decision_id.sql. Safe to replay: IF NOT EXISTS.
+
+ALTER TABLE did.aaa_device_settings ADD COLUMN IF NOT EXISTS push_only boolean NOT NULL DEFAULT false;
+
+CREATE TABLE IF NOT EXISTS did.aaa_password_failures (
+    org_id       integer     NOT NULL,
+    tenant_id    integer     NOT NULL,
+    email        text        NOT NULL, -- lower-case
+    failures     integer     NOT NULL,
+    window_start timestamptz NOT NULL,
+    PRIMARY KEY (org_id, tenant_id, email)
+);
+
+CREATE TABLE IF NOT EXISTS did.aaa_device_password_meta (
+    org_id    integer     NOT NULL,
+    tenant_id integer     NOT NULL,
+    email     text        NOT NULL, -- lower-case
+    set_by    text        NOT NULL CHECK (set_by IN ('admin', 'user')),
+    set_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, tenant_id, email)
+);
+
+CREATE TABLE IF NOT EXISTS did.aaa_tenant_settings (
+    org_id                    integer NOT NULL,
+    tenant_id                 integer NOT NULL,
+    users_set_device_password boolean NOT NULL DEFAULT true,
+    PRIMARY KEY (org_id, tenant_id)
+);
+
+-- ----------------------------------------------------------------------------
+-- 098_server_group_kind.sql
+-- ----------------------------------------------------------------------------
+
+-- Server groups as a policy target: a KIND on each group, so one table carries
+-- groups, sites and tags.
+--
+-- WHY
+--
+-- An SSH policy scoped people (users, directory groups) but named its servers
+-- one host at a time. Estates are permissioned by where a server is (a site)
+-- and what it is (a tag -- "firewalls", "prod-db") as much as by a hand-made
+-- list, and all three are the same thing to the policy engine: a named set of
+-- endpoints. did.epm_server_group already is that set (members in
+-- did.epm_server_group_mapping), so a policy's ssh.serverGroups names rows here
+-- and the kind is only how the console groups and labels them.
+--
+-- kind is 'group', 'site' or 'tag'; existing rows are plain groups.
+-- A member appears once per group: the unique index below is what lets the
+-- membership API replace a group's members without counting duplicates.
+--
+-- Numbered 098, following 097_radius_authnull_passwords.sql. Safe to run repeatedly, and
+-- a no-op on a database without the tables.
+
+DO $$
+BEGIN
+  IF to_regclass('did.epm_server_group') IS NOT NULL THEN
+    ALTER TABLE did.epm_server_group
+      ADD COLUMN IF NOT EXISTS kind character varying(16) NOT NULL DEFAULT 'group';
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'epm_server_group_kind_check') THEN
+      ALTER TABLE did.epm_server_group
+        ADD CONSTRAINT epm_server_group_kind_check CHECK (kind IN ('group', 'site', 'tag'));
+    END IF;
+  END IF;
+
+  IF to_regclass('did.epm_server_group_mapping') IS NOT NULL THEN
+    -- Duplicates from the old endpoint-group pages would block the index.
+    DELETE FROM did.epm_server_group_mapping a
+     USING did.epm_server_group_mapping b
+     WHERE a.epm_server_group_id = b.epm_server_group_id
+       AND a.machine_id = b.machine_id
+       AND a.id > b.id;
+    CREATE UNIQUE INDEX IF NOT EXISTS epm_server_group_mapping_member_uniq
+      ON did.epm_server_group_mapping (epm_server_group_id, machine_id);
+  END IF;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 099_rdp_sessions.sql
+-- ----------------------------------------------------------------------------
+
+-- Shared RDP sessions (design doc "PAM Permissions & Shared RDP", B1 design),
+-- in each ORGANISATION database.
+--
+-- WHY
+--
+-- A shared RDP session is one Windows logon, opened by the gateway (rdpgw +
+-- guacd) with a vaulted local-account password, watched by up to five people
+-- and typed into by one. The broker (internal/pam/rdpsessions) keeps who is in
+-- it and who controls it; rdpgw enforces that.
+--
+--   rdp_sessions        one row per session; state pending -> waiting_for_watcher
+--                       -> active -> ended (final); controller = one participant
+--   rdp_participants    the people; a joiner holds a seat from the invite on and
+--                       is attached once their decision allowed them (MFA)
+--   rdp_tickets         one-time admission to rdpgw, 60 s, hash only
+--   rdp_invites         one-time join links, 15 min, hash only
+--   rdp_session_events  the timeline: start, allow, invite, join, attach, control,
+--                       leave, end -- who and when (B9)
+--   rdp_decisions       written by authn-service per RDP decision (start / join);
+--                       the credential is released once per allowed start
+--
+-- Numbered 099, following 098_server_group_kind.sql. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.rdp_sessions (
+    id                       uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id                   integer     NOT NULL,
+    endpoint_id              bigint      NOT NULL,
+    account                  text        NOT NULL,
+    jump_server_id           integer     NOT NULL,
+    owner_email              text        NOT NULL,
+    state                    text        NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'waiting_for_watcher', 'active', 'ended')),
+    controller_participant_id uuid,
+    max_participants         integer     NOT NULL DEFAULT 5 CHECK (max_participants BETWEEN 1 AND 5),
+    require_watcher          boolean     NOT NULL DEFAULT false,
+    created_at               timestamptz NOT NULL DEFAULT now(),
+    started_at               timestamptz,
+    ended_at                 timestamptz,
+    end_reason               text
+);
+CREATE INDEX IF NOT EXISTS rdp_sessions_live ON did.rdp_sessions (org_id, jump_server_id) WHERE state <> 'ended';
+
+CREATE TABLE IF NOT EXISTS did.rdp_participants (
+    id          uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id      integer     NOT NULL,
+    session_id  uuid        NOT NULL REFERENCES did.rdp_sessions (id),
+    email       text        NOT NULL,
+    role        text        NOT NULL CHECK (role IN ('owner', 'viewer')),
+    joined_at   timestamptz NOT NULL DEFAULT now(),
+    attached_at timestamptz,
+    left_at     timestamptz
+);
+-- One seat per person per session while they are in it.
+CREATE UNIQUE INDEX IF NOT EXISTS rdp_participants_one_seat
+    ON did.rdp_participants (session_id, lower(email)) WHERE left_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS did.rdp_tickets (
+    token_hash     text        PRIMARY KEY,
+    org_id         integer     NOT NULL,
+    session_id     uuid        NOT NULL REFERENCES did.rdp_sessions (id),
+    participant_id uuid        NOT NULL REFERENCES did.rdp_participants (id),
+    expires_at     timestamptz NOT NULL,
+    used_at        timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS did.rdp_invites (
+    token_hash text        PRIMARY KEY,
+    org_id     integer     NOT NULL,
+    session_id uuid        NOT NULL REFERENCES did.rdp_sessions (id),
+    created_by text        NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    expires_at timestamptz NOT NULL,
+    used_at    timestamptz,
+    used_by    text
+);
+
+CREATE TABLE IF NOT EXISTS did.rdp_session_events (
+    id         bigserial   PRIMARY KEY,
+    org_id     integer     NOT NULL,
+    session_id uuid        NOT NULL REFERENCES did.rdp_sessions (id),
+    at         timestamptz NOT NULL DEFAULT clock_timestamp(),
+    kind       text        NOT NULL,
+    actor      text,
+    detail     text
+);
+CREATE INDEX IF NOT EXISTS rdp_session_events_session ON did.rdp_session_events (session_id, id);
+
+CREATE TABLE IF NOT EXISTS did.rdp_decisions (
+    id                     uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id                 integer     NOT NULL,
+    session_id             uuid        NOT NULL REFERENCES did.rdp_sessions (id),
+    participant_id         uuid        NOT NULL REFERENCES did.rdp_participants (id),
+    action                 text        NOT NULL CHECK (action IN ('start', 'join')),
+    email                  text        NOT NULL,
+    outcome                text        NOT NULL CHECK (outcome IN ('allow', 'deny')),
+    reason                 text,
+    policy_id              uuid,
+    mfa_challenge_ref      text,
+    decided_at             timestamptz NOT NULL DEFAULT now(),
+    credential_released_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS rdp_decisions_session ON did.rdp_decisions (session_id);
+
+-- ----------------------------------------------------------------------------
+-- 100_gateway_credential_component.sql
+-- ----------------------------------------------------------------------------
+
+-- A component on gateway credentials: sshproxy and rdpgw on one gateway each
+-- hold their own credential (design doc, B1, decision D1).
+--
+-- WHY
+--
+-- A credential is bound to one did.jump_server row. Two processes sharing one
+-- would overwrite each other's heartbeat, claim each other's jobs, and both
+-- break when either is rotated. So the gateway row stays one (the console
+-- shows one gateway per VM) and each process on it gets a credential of its
+-- own component; routes accept only their component's tokens
+-- (gatewayauth.RequireComponent).
+--
+-- Existing credentials are sshproxy's: component 'ssh'.
+--
+-- Numbered 100, following 099_rdp_sessions.sql. Safe to run repeatedly.
+
+DO $$
+BEGIN
+  IF to_regclass('did.gateway_credentials') IS NOT NULL THEN
+    ALTER TABLE did.gateway_credentials ADD COLUMN IF NOT EXISTS component text NOT NULL DEFAULT 'ssh';
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'gateway_credentials_component_check') THEN
+      ALTER TABLE did.gateway_credentials
+        ADD CONSTRAINT gateway_credentials_component_check CHECK (component IN ('ssh', 'rdp'));
+    END IF;
+    DROP INDEX IF EXISTS did.gateway_credentials_one_active;
+    CREATE UNIQUE INDEX IF NOT EXISTS gateway_credentials_one_active_per_component
+      ON did.gateway_credentials (org_id, jump_server_id, component) WHERE revoked_at IS NULL;
+  END IF;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 101_db_session_tool_statements.sql
+-- ----------------------------------------------------------------------------
+
+-- 101: a recording's tool statements (B5; internal/database/dbvault/statement_kind.go).
+--
+-- pgAdmin, DBeaver and the like run their own statements on every connection -- session settings,
+-- version checks, catalog reads. Each recorded statement is classified "tool" or "user" when it is
+-- shown; a recording counts its tool statements as they are stored, so the session lists can say
+-- how many of its statements were the person's. NULL: a recording stored before this migration,
+-- counted the first time the console lists it.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.db_session_recordings ADD COLUMN IF NOT EXISTS tool_statements integer;
+ALTER TABLE did.db_session_recordings ALTER COLUMN tool_statements SET DEFAULT 0;
+CREATE INDEX IF NOT EXISTS db_session_recordings_uncounted ON did.db_session_recordings (org_id, tenant_id)
+    WHERE tool_statements IS NULL;
+
+-- ----------------------------------------------------------------------------
+-- 101_idp_app_login_url.sql
+-- ----------------------------------------------------------------------------
+
+-- App sign-in: where a user's tile opens the application, and whether the tile is shown.
+--
+--   idp_apps.login_url        the page that starts the application's sign-in (OpenID Connect's
+--                             initiate_login_uri, Okta's "Initiate login URI"): a My apps tile
+--                             opens it, the application sends the user to AuthNull, and the
+--                             AuthNull session signs them in. Empty: the tile has nowhere to go.
+--   idp_apps.show_on_my_apps  false hides the application from users' My apps; it still signs in.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.idp_apps ADD COLUMN IF NOT EXISTS login_url text NOT NULL DEFAULT '';
+ALTER TABLE did.idp_apps ADD COLUMN IF NOT EXISTS show_on_my_apps boolean NOT NULL DEFAULT true;
+
+-- ----------------------------------------------------------------------------
+-- 105_db_service_accounts.sql
+-- ----------------------------------------------------------------------------
+
+-- 105: database service accounts -- non-human database logins (cron jobs, backups, PgBouncer,
+-- in-house apps) that cannot fetch a short-lived connection string or answer a push.
+--
+-- An administrator creates one in the console (internal/database/dbsecurity) and gets its secret
+-- once. The job logs in through ProxySQL as "<db_role>,svc:<name>" with the secret as the password;
+-- authn-service checks the secret against secret_hash and asks the policy engine, which lets the
+-- login in only through a policy listed in policy_ids whose action is allow and whose conditions
+-- hold (internal/policy/dbpolicy). No push is ever sent.
+--
+-- secret_hash is the SHA-256 (hex) of a 256-bit random secret, as for proxy and gateway
+-- credentials (migration 021): a slow hash buys nothing for a value that cannot be guessed.
+-- Rotating replaces it, so the old secret stops at once.
+--
+-- Lives in each org's database. Numbered 105. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.db_service_accounts (
+    id            serial      PRIMARY KEY,
+    org_id        integer     NOT NULL,
+    tenant_id     integer     NOT NULL,
+    name          text        NOT NULL CONSTRAINT db_service_accounts_name CHECK (name ~ '^[a-z0-9][a-z0-9_.-]{0,62}$'),
+    description   text        NOT NULL DEFAULT '',
+    policy_ids    uuid[]      NOT NULL DEFAULT '{}',
+    enabled       boolean     NOT NULL DEFAULT true,
+    secret_hash   text        NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    created_by    integer,
+    updated_at    timestamptz NOT NULL DEFAULT now(),
+    rotated_at    timestamptz NOT NULL DEFAULT now(),
+    last_used_at  timestamptz,
+    UNIQUE (org_id, tenant_id, name)
+);
+
+-- ----------------------------------------------------------------------------
+-- 106_db_security_alerts.sql
+-- ----------------------------------------------------------------------------
+
+-- 106: database security alerts, and the failed-login lockout settings.
+--
+-- did.db_security_alerts holds what an administrator should look at:
+--   login_lockout        a person, service account or client address failed too many database
+--                        logins in a short window and is locked out for a while (authn-service)
+--   refused_statements   many statements refused in one session                 (dbsecurity)
+--   unusual_hour         a login at an hour the person has never logged in at    (dbsecurity)
+--   statement_spike      a session ran far more statements a minute than usual  (dbsecurity)
+-- The console lists them and acknowledges them (POST /api/v1/database/security/alerts/*).
+--
+-- The lockout thresholds are per tenant in did.database_access_settings; NULL is the default
+-- (5 failures in 5 minutes lock for 15 minutes), lockout_failures 0 turns lockout off.
+--
+-- Lives in each org's database. Numbered 106. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.db_security_alerts (
+    id                bigserial   PRIMARY KEY,
+    org_id            integer     NOT NULL,
+    tenant_id         integer     NOT NULL,
+    at                timestamptz NOT NULL DEFAULT now(),
+    kind              text        NOT NULL,
+    severity          text        NOT NULL DEFAULT 'warning'
+                      CONSTRAINT db_security_alerts_severity CHECK (severity IN ('info', 'warning', 'critical')),
+    subject_type      text        NOT NULL,   -- user | service_account | ip
+    subject           text        NOT NULL,   -- email, account name or address
+    client_ip         text,
+    database_name     text,
+    db_user           text,
+    proxy_session_id  bigint,
+    message           text        NOT NULL,
+    details           jsonb       NOT NULL DEFAULT '{}',
+    -- One alert per thing: a rule that fires again for the same session or hour adds nothing.
+    dedup_key         text        UNIQUE,
+    acknowledged_at   timestamptz,
+    acknowledged_by   integer
+);
+
+CREATE INDEX IF NOT EXISTS db_security_alerts_recent ON did.db_security_alerts (org_id, tenant_id, at DESC);
+
+DO $$
+BEGIN
+    IF to_regclass('did.database_access_settings') IS NULL THEN
+        RETURN;
+    END IF;
+    ALTER TABLE did.database_access_settings
+        ADD COLUMN IF NOT EXISTS lockout_failures       integer CHECK (lockout_failures BETWEEN 0 AND 100),
+        ADD COLUMN IF NOT EXISTS lockout_window_minutes integer CHECK (lockout_window_minutes BETWEEN 1 AND 1440),
+        ADD COLUMN IF NOT EXISTS lockout_minutes        integer CHECK (lockout_minutes BETWEEN 1 AND 1440);
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 107_db_public_connect.sql
+-- ----------------------------------------------------------------------------
+
+-- 107: whether every role may connect to a synced database -- CONNECT granted to PUBLIC, as
+-- PostgreSQL grants it on a new database by default. The database agent reports it with each
+-- database (dbSync publicConnect); the risk warnings (dbvault/risks.go) flag it. NULL until an agent
+-- that reports it has synced, and for MySQL, which has no PUBLIC.
+--
+-- Replayed on every start: idempotent, and a no-op on a database without the table.
+
+DO $$
+BEGIN
+  IF to_regclass('did.db_synchronization') IS NOT NULL THEN
+    ALTER TABLE did.db_synchronization ADD COLUMN IF NOT EXISTS public_connect boolean;
+  END IF;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 109_db_account_loans.sql
+-- ----------------------------------------------------------------------------
+
+-- 109: lending an owned database account (dbvault/loans.go).
+--
+-- The owner of an account (092, db_account_owners) lends it to a teammate for a while: from now
+-- until ends_at. One holder at a time: an account has at most one loan in force (ended_at IS
+-- NULL), which the partial unique index guarantees under concurrent lends. While lent, only the
+-- holder may log in as the account -- not the owner. A loan ends at ends_at (the sweep marks it
+-- 'expired'), when the owner, an administrator or the server's database admin takes it back
+-- ('taken_back'), or when the account changes or loses its owner ('owner_changed'). Rows are
+-- never deleted: they are the loan history.
+--
+-- database_access_settings.loan_end_kills_sessions: whether the holder's open sessions on the
+-- account are ended with the loan (default on).
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.db_account_loans (
+    id           uuid        PRIMARY KEY,
+    org_id       integer     NOT NULL,
+    tenant_id    integer     NOT NULL,
+    db_host_id   integer     NOT NULL,
+    role         text        NOT NULL,
+    owner_email  text        NOT NULL,
+    holder_email text        NOT NULL,
+    note         text,
+    starts_at    timestamptz NOT NULL DEFAULT now(),
+    ends_at      timestamptz NOT NULL,
+    ended_at     timestamptz,
+    ended_how    text
+                 CONSTRAINT db_account_loans_ended_how CHECK (ended_how IN ('expired', 'taken_back', 'owner_changed')),
+    ended_by     text,
+    CONSTRAINT db_account_loans_window CHECK (ends_at > starts_at),
+    CONSTRAINT db_account_loans_ended CHECK ((ended_at IS NULL) = (ended_how IS NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS db_account_loans_one_holder ON did.db_account_loans (org_id, db_host_id, role)
+    WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS db_account_loans_role ON did.db_account_loans (org_id, role) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS db_account_loans_history ON did.db_account_loans (org_id, tenant_id, starts_at DESC);
+
+ALTER TABLE did.database_access_settings ADD COLUMN IF NOT EXISTS loan_end_kills_sessions boolean NOT NULL DEFAULT true;
+
+-- ----------------------------------------------------------------------------
+-- 110_db_host_admins.sql
+-- ----------------------------------------------------------------------------
+
+-- 110: database admins per database server (dbvault/admins.go).
+--
+-- An administrator names, per server (db_hosts), one primary admin and any number of alternates:
+-- AuthNull users, by email. The primary admin is an approver of every access request for a
+-- database on the server, may revoke its grants, may set and remove its account owners and may
+-- take back its loans. Alternates have no rights but one: taking the primary role over when the
+-- primary is away (db_admin_takeovers) -- at once, with a reason, the primary told by email. The
+-- previous primary becomes an alternate; an administrator can revert the takeover.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.db_host_admins (
+    org_id      integer     NOT NULL,
+    tenant_id   integer     NOT NULL,
+    db_host_id  integer     NOT NULL,
+    admin_email text        NOT NULL,
+    role        text        NOT NULL
+                CONSTRAINT db_host_admins_role CHECK (role IN ('primary', 'alternate')),
+    set_by      text,
+    set_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, db_host_id, admin_email)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS db_host_admins_one_primary ON did.db_host_admins (org_id, db_host_id) WHERE role = 'primary';
+CREATE INDEX IF NOT EXISTS db_host_admins_email ON did.db_host_admins (org_id, admin_email);
+
+CREATE TABLE IF NOT EXISTS did.db_admin_takeovers (
+    id               uuid        PRIMARY KEY,
+    org_id           integer     NOT NULL,
+    tenant_id        integer     NOT NULL,
+    db_host_id       integer     NOT NULL,
+    taken_by         text        NOT NULL,
+    previous_primary text,
+    reason           text        NOT NULL,
+    taken_at         timestamptz NOT NULL DEFAULT now(),
+    reverted_at      timestamptz,
+    reverted_by      text
+);
+
+CREATE INDEX IF NOT EXISTS db_admin_takeovers_host ON did.db_admin_takeovers (org_id, db_host_id, taken_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 111_idp_backchannel_logout.sql
+-- ----------------------------------------------------------------------------
+
+-- OpenID Connect Back-Channel Logout: where an application is told that a user signed out of
+-- AuthNull, so it can end its own session. Empty: the application is not told.
+ALTER TABLE did.app_clients ADD COLUMN IF NOT EXISTS backchannel_logout_uri text NOT NULL DEFAULT '';
+
+-- ----------------------------------------------------------------------------
+-- 112_db_service_account_oauth.sql
+-- ----------------------------------------------------------------------------
+
+-- OAuth client credentials for database service accounts (docs: "Passwordless application access
+-- to databases (OAuth)" design spec; internal/database/dbsecurity/oauth.go).
+--
+-- An application proves itself to AuthNull with an OAuth client of its service account and gets a
+-- short-lived access token, which it uses as the database password through the proxy
+-- ("<role>,svc:<account>" / "dat.<org>.<random>"). authn-service checks the token at login by its
+-- SHA-256 hash: found, not expired, not revoked, its client not revoked, belonging to the account
+-- the username names, the account enabled.
+--
+--   client id      dsc-<org>-<16 random bytes hex>
+--   client secret  dcs_<32 random bytes, base64url>     stored as SHA-256 hex
+--   access token   dat.<org>.<32 random bytes, base64url> stored as SHA-256 hex
+
+-- How long an account's access tokens live, and whether its static secret (the account's own,
+-- from serviceAccounts/create or rotate) still logs in. An account moved to OAuth turns it off.
+ALTER TABLE did.db_service_accounts
+    ADD COLUMN IF NOT EXISTS token_ttl_minutes   integer NOT NULL DEFAULT 15,
+    ADD COLUMN IF NOT EXISTS allow_static_secret boolean NOT NULL DEFAULT true;
+
+DO $$ BEGIN
+    ALTER TABLE did.db_service_accounts ADD CONSTRAINT db_service_accounts_token_ttl
+        CHECK (token_ttl_minutes BETWEEN 5 AND 60);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+CREATE TABLE IF NOT EXISTS did.db_service_account_clients (
+    id            serial      PRIMARY KEY,
+    org_id        integer     NOT NULL,
+    tenant_id     integer     NOT NULL,
+    account_id    integer     NOT NULL REFERENCES did.db_service_accounts (id) ON DELETE CASCADE,
+    client_id     text        NOT NULL UNIQUE,
+    kind          text        NOT NULL DEFAULT 'secret' CHECK (kind IN ('secret', 'key')),
+    secret_hash   text,                      -- kind 'secret'
+    public_key    text,                      -- kind 'key' (PEM), a later change
+    label         text        NOT NULL DEFAULT '',
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    created_by    integer,
+    last_used_at  timestamptz,
+    revoked_at    timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS db_service_account_clients_account
+    ON did.db_service_account_clients (account_id) WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS did.db_service_account_tokens (
+    token_hash   text        PRIMARY KEY,
+    client_id    integer     NOT NULL REFERENCES did.db_service_account_clients (id) ON DELETE CASCADE,
+    account_id   integer     NOT NULL REFERENCES did.db_service_accounts (id) ON DELETE CASCADE,
+    org_id       integer     NOT NULL,
+    tenant_id    integer     NOT NULL,
+    issued_at    timestamptz NOT NULL DEFAULT now(),
+    expires_at   timestamptz NOT NULL,
+    revoked_at   timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS db_service_account_tokens_expiry ON did.db_service_account_tokens (expires_at);
+CREATE INDEX IF NOT EXISTS db_service_account_tokens_account ON did.db_service_account_tokens (account_id);
+
+-- ----------------------------------------------------------------------------
+-- 113_db_service_account_assertions.sql
+-- ----------------------------------------------------------------------------
+
+-- The private-key method for service-account OAuth clients (internal/database/dbsecurity/oauth_key.go):
+-- an application proves itself with a JWT signed by its private key (OAuth private_key_jwt, RFC 7523),
+-- verified against the client's public key (db_service_account_clients.public_key, kind 'key').
+--
+-- Each assertion's jti is accepted once: it is kept here until the assertion expires (at most five
+-- minutes), so a captured assertion cannot be replayed. Expired rows are pruned when one is added.
+
+CREATE TABLE IF NOT EXISTS did.db_service_account_assertions (
+    client_id   integer     NOT NULL REFERENCES did.db_service_account_clients (id) ON DELETE CASCADE,
+    jti         text        NOT NULL,
+    expires_at  timestamptz NOT NULL,
+    PRIMARY KEY (client_id, jti)
+);
+
+CREATE INDEX IF NOT EXISTS db_service_account_assertions_expiry ON did.db_service_account_assertions (expires_at);
+
+-- ----------------------------------------------------------------------------
+-- 114_db_direct_access_per_server.sql
+-- ----------------------------------------------------------------------------
+
+-- Direct access, per database server (internal/database/repo/direct_access.go).
+--
+-- An agent can serve several database servers (data-source.yaml: PostgreSQL and MySQL, or several
+-- of either). Its direct-access report -- can anything but ProxySQL log in as a managed account? --
+-- is per server, but was stored on the agent's did.epm_machines row (migration 069), so each
+-- server's report overwrote the last. It is kept here per agent and server; the epm_machines
+-- columns now hold the worst status across the agent's servers, for consoles that read only them.
+-- server is "host:port" ("" for an agent that predates it).
+
+CREATE TABLE IF NOT EXISTS did.db_direct_access (
+    machine_id  integer     NOT NULL,
+    tenant_id   integer     NOT NULL,
+    server      text        NOT NULL DEFAULT '',
+    engine      text        NOT NULL DEFAULT '',
+    status      text        NOT NULL CONSTRAINT db_direct_access_status CHECK (status IN ('protected', 'exposed', 'unknown')),
+    detail      text        NOT NULL DEFAULT '',
+    checked_at  timestamptz NOT NULL,
+    PRIMARY KEY (machine_id, server)
+);
+
+-- ----------------------------------------------------------------------------
+-- 115_app_access_requests.sql
+-- ----------------------------------------------------------------------------
+
+-- 115: just-in-time application access: requests, approvals, grants (internal/appaccess).
+--
+-- An app policy can require approval (actions.approval). Approval of each sign-in is asked during
+-- the sign-in itself (authn-service app_approval.go). This is the other way in, as for databases
+-- (migration 080): a person asks ahead -- for how long, why, under which ticket -- the approvers
+-- are pushed and can decide in the console at any time, and an approval is a grant: sign-ins to
+-- the application under the policy until ends_at (or, for a policy whose validMinutes is 0, one
+-- sign-in). The policy engine's answer to authn-service carries the person's active grant, and the
+-- application's session ends no later than ends_at.
+--
+-- The requester is an AuthNull user (did.users.user_id), as the console knows them and as an app
+-- sign-in names them.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.app_access_requests (
+    id              uuid        PRIMARY KEY,
+    org_id          integer     NOT NULL,
+    tenant_id       integer     NOT NULL,
+    policy_id       uuid        NOT NULL,
+    app_id          uuid        NOT NULL,
+    app_name        text        NOT NULL DEFAULT '',
+    requester_id    integer     NOT NULL,
+    requester_email text        NOT NULL,
+    minutes         integer     NOT NULL DEFAULT 0,  -- 0: one sign-in (validMinutes 0)
+    justification   text,
+    ticket          text,
+    approvers       jsonb       NOT NULL,            -- the emails pushed, as resolved at the request
+    challenges      jsonb       NOT NULL DEFAULT '[]', -- [{email, challengeId}]
+    status          text        NOT NULL DEFAULT 'pending'
+                    CONSTRAINT app_access_requests_status
+                    CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled', 'revoked', 'used')),
+    decided_by      text,
+    decided_at      timestamptz,
+    decision_note   text,
+    ends_at         timestamptz,
+    used_at         timestamptz,
+    client_ip       text,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS app_access_requests_requester ON did.app_access_requests (org_id, requester_id, app_id, status);
+CREATE INDEX IF NOT EXISTS app_access_requests_pending ON did.app_access_requests (org_id, status) WHERE status = 'pending';
+
+-- ----------------------------------------------------------------------------
+-- 116_idp_app_assignment_required.sql
+-- ----------------------------------------------------------------------------
+
+-- App sign-in: whether an application needs an assignment, for SAML and OpenID Connect alike.
+--
+--   idp_apps.assignment_required  true: only users assigned to the application (directly, or
+--                                 through a directory group) may sign in to it, and its app
+--                                 policies then decide how. false: the app policies alone decide.
+--                                 Assignments are also what My apps shows for such an application.
+--
+-- SAML applications always needed an assignment and OpenID Connect ones never did, so existing
+-- applications keep that. New ones are saved with an explicit value. MFA API applications keep
+-- their own login and never use it.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.idp_apps ADD COLUMN IF NOT EXISTS assignment_required boolean;
+UPDATE did.idp_apps SET assignment_required = (protocol = 'saml') WHERE assignment_required IS NULL;
+ALTER TABLE did.idp_apps ALTER COLUMN assignment_required SET DEFAULT false;
+ALTER TABLE did.idp_apps ALTER COLUMN assignment_required SET NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- 117_db_service_account_owner_expiry.sql
+-- ----------------------------------------------------------------------------
+
+-- Service accounts: an owner, and credentials that age (internal/database/dbsecurity).
+--
+--   owner, owner_email    who answers for the account: a person or team, and where to reach them.
+--                         A note for audits and for a leaked secret; it grants nothing.
+--   secret_max_age_days   rotate the account's static secret at least this often. Overdue raises
+--                         a security alert (secret_rotation_due); nothing is cut off. NULL: no
+--                         reminder.
+--   clients.expires_at    an OAuth client gets no token after this (refused as "client expired",
+--                         audited); a security alert (client_expiring) comes 14 days before.
+--                         NULL: never expires.
+--
+-- Lives in each org's database. Numbered 117. Safe to run repeatedly.
+
+ALTER TABLE did.db_service_accounts
+    ADD COLUMN IF NOT EXISTS owner               text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS owner_email         text    NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS secret_max_age_days integer;
+
+DO $$ BEGIN
+    ALTER TABLE did.db_service_accounts ADD CONSTRAINT db_service_accounts_secret_max_age
+        CHECK (secret_max_age_days BETWEEN 1 AND 730);
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+ALTER TABLE did.db_service_account_clients
+    ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+
+-- ----------------------------------------------------------------------------
+-- 118_idp_saml_single_logout.sql
+-- ----------------------------------------------------------------------------
+
+-- SAML Single Logout: where a SAML application receives logout messages, and by which binding.
+-- When a user signs out of AuthNull, each SAML application the session signed in to that has
+-- one is sent a signed LogoutRequest there, in turn, through the browser; an application that
+-- starts the logout itself is answered there with a LogoutResponse. Empty: the application is
+-- not told (its own session stays until it ends). See internal/idp/saml_slo.go.
+--
+--   slo_url      the service provider's SingleLogoutService location (https)
+--   slo_binding  redirect (HTTP-Redirect) | post (HTTP-POST)
+--
+-- Numbered 118, following 117_db_service_account_owner_expiry.sql. Safe to run repeatedly.
+
+ALTER TABLE did.idp_saml_sps ADD COLUMN IF NOT EXISTS slo_url text NOT NULL DEFAULT '';
+ALTER TABLE did.idp_saml_sps ADD COLUMN IF NOT EXISTS slo_binding text NOT NULL DEFAULT ''
+    CHECK (slo_binding IN ('', 'redirect', 'post'));
+
+-- ----------------------------------------------------------------------------
+-- 119_idp_app_sessions.sql
+-- ----------------------------------------------------------------------------
+
+-- Live app sessions (Web PAM gap 3): one row per application a browser's AuthNull session
+-- signed in to (OpenID Connect or SAML), so an administrator can see who is signed in to which
+-- application and end one (internal/idp/app_sessions.go). A later sign-in to the same
+-- application in the same AuthNull session updates its row.
+--
+--   sid           the AuthNull session's public id (idpSession.SID, the ID token's sid): not a
+--                 secret and finds nothing by itself
+--   client_id     the OpenID Connect client ID, or the SAML service provider's entity ID
+--   subject       the user's sub (user:<id> AuthNull user, ad:<id> directory user)
+--   auth_time     when the user authenticated (unix seconds), for a sign-out everywhere
+--   issued_at_ms  the latest sign-in to this application in the session (unix ms), for the
+--                 application's own logout
+--   ended_at      null while live; end_reason says why it ended: admin_ended, signed_out,
+--                 signed_out_everywhere, app_logout, expired, idle
+--
+-- Numbered 119, following 118_idp_saml_single_logout.sql. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.idp_app_sessions (
+    id            bigserial PRIMARY KEY,
+    org_id        int         NOT NULL,
+    tenant_id     int         NOT NULL,
+    app_id        text        NOT NULL,
+    app_name      text        NOT NULL DEFAULT '',
+    protocol      text        NOT NULL CHECK (protocol IN ('oidc', 'saml')),
+    client_id     text        NOT NULL,
+    sid           text        NOT NULL,
+    subject       text        NOT NULL,
+    user_kind     text        NOT NULL CHECK (user_kind IN ('ad', 'authnull')),
+    user_id       int         NOT NULL,
+    user_label    text        NOT NULL DEFAULT '',
+    user_email    text        NOT NULL DEFAULT '',
+    auth_time     bigint      NOT NULL DEFAULT 0,
+    issued_at_ms  bigint      NOT NULL DEFAULT 0,
+    signed_in_at  timestamptz NOT NULL DEFAULT now(),
+    last_seen_at  timestamptz NOT NULL DEFAULT now(),
+    ip            text        NOT NULL DEFAULT '',
+    user_agent    text        NOT NULL DEFAULT '',
+    mfa_at        timestamptz,
+    ended_at      timestamptz,
+    end_reason    text        NOT NULL DEFAULT '',
+    ended_by      text        NOT NULL DEFAULT '',
+    end_note      text        NOT NULL DEFAULT ''
+);
+
+-- One live row per (session, application).
+CREATE UNIQUE INDEX IF NOT EXISTS idp_app_sessions_live_uniq
+    ON did.idp_app_sessions (org_id, sid, protocol, client_id) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idp_app_sessions_org_live
+    ON did.idp_app_sessions (org_id, signed_in_at DESC) WHERE ended_at IS NULL;
+CREATE INDEX IF NOT EXISTS idp_app_sessions_org_ended
+    ON did.idp_app_sessions (org_id, ended_at DESC) WHERE ended_at IS NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- 120_idp_app_requestable.sql
+-- ----------------------------------------------------------------------------
+
+-- The app catalog: an application an administrator marks requestable can be asked for, from My
+-- apps, by a person no app policy gives it to; any administrator approves it for up to a week
+-- (internal/appaccess catalog.go). Off by default: an application is never offered to people
+-- until an administrator says so.
+--
+-- A catalog request is a did.app_access_requests row whose policy_id is the nil UUID (no policy
+-- stands behind it), so it needs no change there.
+--
+-- Numbered 120, following 119_idp_app_sessions.sql. Safe to run repeatedly.
+
+ALTER TABLE did.idp_apps ADD COLUMN IF NOT EXISTS requestable boolean NOT NULL DEFAULT false;
+
+-- ----------------------------------------------------------------------------
+-- 121_app_catalog_review.sql
+-- ----------------------------------------------------------------------------
+
+-- The app catalog's review (internal/appaccess catalog.go): a catalog request is no longer pushed
+-- to every administrator. It waits in the console's Approvals; an administrator reviews it, may
+-- change when it starts and how long it lasts, and approves -- and the approval is confirmed with a
+-- push to that administrator's own phone before it takes effect.
+--
+--   starts_at        when the requester asked the access to start; NULL: as soon as it is approved
+--   grant_starts_at  when the approved access starts (the reviewer may move it); NULL on older
+--                    grants, which start when they were decided (decided_at)
+--   confirm          an approval waiting for its approver's push:
+--                    {by, challengeId, minutes, startsAt, note, at}; NULL otherwise
+--
+-- Numbered 121, following 120_idp_app_requestable.sql. Safe to run repeatedly.
+
+ALTER TABLE did.app_access_requests ADD COLUMN IF NOT EXISTS starts_at timestamptz;
+ALTER TABLE did.app_access_requests ADD COLUMN IF NOT EXISTS grant_starts_at timestamptz;
+ALTER TABLE did.app_access_requests ADD COLUMN IF NOT EXISTS confirm jsonb;
+
+-- ----------------------------------------------------------------------------
+-- 122_db_service_account_team_email.sql
+-- ----------------------------------------------------------------------------
+
+-- Service accounts: a team address for alerts, beside the owner (internal/database/dbsecurity).
+--
+--   team_email   a mailbox (e.g. the app team's) that also gets the account's alerts. A note: it
+--                grants nothing and need not be an AuthNull user. The owner (owner_email) must be
+--                an active AuthNull user of the tenant, picked in the console.
+--
+-- Lives in each org's database. Numbered 122. Safe to run repeatedly.
+
+ALTER TABLE did.db_service_accounts
+    ADD COLUMN IF NOT EXISTS team_email text NOT NULL DEFAULT '';
+
+-- ----------------------------------------------------------------------------
+-- 122_identity_account_links.sql
+-- ----------------------------------------------------------------------------
+
+-- Identity account links: which AuthNull identity a directory account belongs to.
+--
+-- A person's AuthNull identity is their platform user (did.users), anchored on the email
+-- they were onboarded with -- the one their phone is enrolled under. Their directory
+-- accounts (did.ad_users: AD and Entra) can carry other names and emails
+-- ("AUTHNULL\satyam", satyam@authnull.lab for sathyam@authnull.com). Before this table the
+-- only connection was an equal email, so such a person got no push for their AD logons
+-- unless every policy named them as its IAM user.
+--
+-- One row per directory account. user_id NULL records an administrator's explicit unlink,
+-- so automatic linking never re-links an account an administrator detached.
+-- Idempotent: applied to every database with a did schema.
+
+CREATE TABLE IF NOT EXISTS did.identity_account_links (
+    ad_user_id integer     PRIMARY KEY REFERENCES did.ad_users (id) ON DELETE CASCADE,
+    user_id    integer     REFERENCES did.users (user_id) ON DELETE CASCADE,
+    source     text        NOT NULL CHECK (source IN ('auto_email', 'auto_upn', 'admin')),
+    created_by integer,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS identity_account_links_user ON did.identity_account_links (user_id);
+
+-- Existing accounts: link where the directory email, then the UPN, names exactly one
+-- platform user of the same tenant. The same rules as identitylinks.AutoLinkDirectory.
+INSERT INTO did.identity_account_links (ad_user_id, user_id, source)
+SELECT a.id, min(u.user_id), 'auto_email'
+  FROM did.ad_users a
+  JOIN did.users u ON lower(btrim(u.email_address)) = lower(btrim(a.email_id))
+                  AND u.domain_id = a.tenant_id::text
+ WHERE btrim(coalesce(a.email_id, '')) <> ''
+ GROUP BY a.id
+HAVING count(*) = 1
+ON CONFLICT (ad_user_id) DO NOTHING;
+
+INSERT INTO did.identity_account_links (ad_user_id, user_id, source)
+SELECT a.id, min(u.user_id), 'auto_upn'
+  FROM did.ad_users a
+  JOIN did.users u ON lower(btrim(u.email_address)) = lower(btrim(a.user_principal_name))
+                  AND u.domain_id = a.tenant_id::text
+ WHERE btrim(coalesce(a.user_principal_name, '')) <> ''
+ GROUP BY a.id
+HAVING count(*) = 1
+ON CONFLICT (ad_user_id) DO NOTHING;
+
+-- ----------------------------------------------------------------------------
+-- 123_idp_saml_idp_initiated.sql
+-- ----------------------------------------------------------------------------
+
+-- IdP-initiated SAML sign-in (internal/idp saml_start.go): AuthNull can start a sign-in to a SAML
+-- application itself -- from a My apps tile, or the application's start URL
+-- (/api/v1/idp/saml/start?app=<id>) -- and POST an unsolicited, signed Response to the
+-- application's registered ACS URL, as Okta's dashboard does. The application's own login page is
+-- skipped. Same checks as any sign-in: the app policy, its second factor, the assignment.
+--
+--   idp_initiated  AuthNull may start the sign-in itself. On by default; turn it off for an
+--                  application that refuses unsolicited responses (its tile then opens its login
+--                  URL, as before).
+--   relay_state    the RelayState sent with an IdP-initiated Response: where the application
+--                  takes the user after signing in (Salesforce: a path such as /lightning/page/home).
+--                  Empty: none, the application's default landing page.
+--
+-- Numbered 123, following 122_db_service_account_team_email.sql. Safe to run repeatedly.
+
+ALTER TABLE did.idp_saml_sps ADD COLUMN IF NOT EXISTS idp_initiated boolean NOT NULL DEFAULT true;
+ALTER TABLE did.idp_saml_sps ADD COLUMN IF NOT EXISTS relay_state text NOT NULL DEFAULT '';
+
+-- ----------------------------------------------------------------------------
+-- 125_policy_requests.sql
+-- ----------------------------------------------------------------------------
+
+-- Policy requests (internal/policyrequests): people ask for access by requesting a policy
+-- themselves, from the end-user console -- "our workflow starts from policy". Administrators set
+-- the defaults (policies by directory group); anything beyond them a person requests: which
+-- resource, from when until when, and why. An administrator (never the requester) reviews it,
+-- talks it over in its comments, may change it, and approves or rejects it. Approval turns it
+-- into an ordinary policy (did.auth_policy_json) whose validity window (policy_json.validity) is
+-- the request's: in force from its start, as if it did not exist after its end.
+--
+-- Kinds: 'app' first (an application, replacing the app catalog's access requests); database,
+-- endpoint, Active Directory and RADIUS follow, each with its own spec.
+--
+--   policy_requests.status   pending -> approved | rejected | cancelled
+--   policy_requests.spec     what was asked for, by kind ({"appId": …} for an application)
+--   policy_requests.policy_id the policy an approval created
+--
+-- Numbered 125, following 124 (web gateway sessions, on its own branch) and
+-- 123_idp_saml_idp_initiated.sql. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.policy_requests (
+    id              uuid        PRIMARY KEY,
+    org_id          integer     NOT NULL,
+    tenant_id       integer     NOT NULL,
+    kind            text        NOT NULL CHECK (kind IN ('app')),
+    spec            jsonb       NOT NULL,
+    title           text        NOT NULL,
+    requester_id    integer     NOT NULL,
+    requester_email text        NOT NULL,
+    justification   text        NOT NULL,
+    valid_from      timestamptz NOT NULL,
+    valid_until     timestamptz NOT NULL,
+    status          text        NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'approved', 'rejected', 'cancelled')),
+    decided_by      text,
+    decided_at      timestamptz,
+    decision_note   text,
+    require_mfa     boolean,
+    policy_id       uuid,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    CHECK (valid_until > valid_from)
+);
+CREATE INDEX IF NOT EXISTS policy_requests_requester ON did.policy_requests (org_id, requester_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS policy_requests_pending ON did.policy_requests (org_id, created_at) WHERE status = 'pending';
+
+CREATE TABLE IF NOT EXISTS did.policy_request_comments (
+    id          bigserial   PRIMARY KEY,
+    org_id      integer     NOT NULL,
+    request_id  uuid        NOT NULL REFERENCES did.policy_requests (id) ON DELETE CASCADE,
+    author_id   integer     NOT NULL,
+    author_email text       NOT NULL,
+    -- requester or approver (an administrator), as they were when they wrote it
+    author_role text        NOT NULL CHECK (author_role IN ('requester', 'approver')),
+    body        text        NOT NULL,
+    -- what the comment records besides its text: 'updated' (the requester changed the request),
+    -- 'approved', 'rejected', 'cancelled'; NULL for a plain comment
+    event       text,
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS policy_request_comments_request ON did.policy_request_comments (request_id, id);
+
+-- ----------------------------------------------------------------------------
+-- 126_ad_users_object_guid.sql
+-- ----------------------------------------------------------------------------
+
+-- AD accounts keyed by their objectGUID.
+--
+-- A directory account used to be found again by its email alone, so an account without a
+-- mail attribute -- most admin and service accounts, the ones "MFA for Domain Admins" is
+-- for -- could not be synced at all, and a renamed account or a changed email became a new
+-- account (its links and memberships left behind on the old row). The DC sensor now sends
+-- each account's objectGUID, which survives both; AD sync matches on it first, then email,
+-- then logon name, always within the directory.
+--
+-- Not unique: rows synced before this column existed have none, and a unique index over
+-- data nobody has checked could fail the migration. Idempotent: applied to every database
+-- with a did schema.
+
+ALTER TABLE did.ad_users ADD COLUMN IF NOT EXISTS object_guid text;
+
+CREATE INDEX IF NOT EXISTS ad_users_domain_object_guid
+    ON did.ad_users (domain_id, lower(object_guid))
+    WHERE object_guid IS NOT NULL AND object_guid <> '';
+
+-- ----------------------------------------------------------------------------
+-- 127_db_service_account_applications.sql
+-- ----------------------------------------------------------------------------
+
+-- Applications: a service account's OAuth clients, as the programs that use it (internal/database/
+-- dbsecurity/applications.go). Each says what it is and where it may run from:
+--
+--   description    what the application is, e.g. "Nightly backup on server 1"
+--   allowed_hosts  the addresses or CIDR ranges it may ask for a token from, in one spelling
+--                  ("10.0.0.5", "10.0.1.0/24", "2001:db8::/32"); empty: any host, as every client
+--                  before this. A token asked for from anywhere else is refused and audited.
+--   last_used_ip   where it last got a token from
+--
+-- Numbered 127, following 126_ad_users_object_guid.sql (124 is on another branch). Safe to run
+-- repeatedly.
+
+ALTER TABLE did.db_service_account_clients
+    ADD COLUMN IF NOT EXISTS description   text   NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS allowed_hosts text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS last_used_ip  text;
+
+-- ----------------------------------------------------------------------------
+-- 128_db_token_signing_keys.sql
+-- ----------------------------------------------------------------------------
+
+-- Signed access tokens for database service accounts (internal/database/dbsecurity/tokenjwt.go):
+-- the token endpoint can issue an ES256 JWT carrying the account, the application (client id) and
+-- the address it was issued to, which authn-service verifies at the database login.
+--
+--   db_token_signing_keys  one active key per org; the private key is a vault secret
+--                          (kind db_token_signing_key, 042), the public key is here with its kid --
+--                          what authn-service reads to verify. A rotated key stays, retired, and is
+--                          still used to verify until the tokens it signed have expired.
+--
+-- vault_secrets_kind_check is owned by 042_admin_account.sql; the new kind is added there.
+--
+-- Numbered 128, following 127_db_service_account_applications.sql. Safe to run repeatedly.
+
+CREATE TABLE IF NOT EXISTS did.db_token_signing_keys (
+    kid             text        PRIMARY KEY,   -- RFC 7638 thumbprint of the public key
+    org_id          integer     NOT NULL,
+    public_key_pem  text        NOT NULL,
+    status          text        NOT NULL CHECK (status IN ('active', 'retired')),
+    vault_secret_id uuid        NOT NULL,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    retired_at      timestamptz
+);
+CREATE UNIQUE INDEX IF NOT EXISTS db_token_signing_keys_one_active
+    ON did.db_token_signing_keys (org_id) WHERE status = 'active';
+
+-- ----------------------------------------------------------------------------
+-- 129_db_access_log_application.sql
+-- ----------------------------------------------------------------------------
+
+-- The database access log (074) gets two columns for service-account logins:
+--
+--   application  the application (OAuth client id) the login or token request came from
+--   detail       why, for administrators only: a service-account login refused for any reason is
+--                answered "invalid service account credentials" -- telling a guesser which check
+--                failed helps them -- so the reason the console shows was the same; the detail
+--                is the real one ("signed token issued to 10.0.0.5 used from 10.0.0.9").
+--
+-- Written by authn-service (database logins) and authnull-service's token endpoint
+-- (internal/database/dbsecurity/oauth_audit.go); read by internal/database/accesslog.
+--
+-- Numbered 129, following 128_db_token_signing_keys.sql. Safe to run repeatedly.
+
+ALTER TABLE did.db_access_log
+    ADD COLUMN IF NOT EXISTS application text,
+    ADD COLUMN IF NOT EXISTS detail      text;
+CREATE INDEX IF NOT EXISTS db_access_log_application
+    ON did.db_access_log (org_id, application, at DESC) WHERE application IS NOT NULL;
+
+-- ----------------------------------------------------------------------------
+-- 130_policy_requests_database.sql
+-- ----------------------------------------------------------------------------
+
+-- Policy requests for databases (internal/policyrequests, following 125_policy_requests.sql).
+--
+-- A person asks for a database policy of their own: which database (host, engine, name), how they
+-- get in (their own temporary account, a shared role, or more on their own linked account), what
+-- they may do (privileges, tables) and from when until when. An administrator reviews it in the
+-- full database policy form and approves it into an ordinary, time-boxed database policy.
+--
+-- Only databases an administrator marked requestable can be asked for, and only by the directory
+-- groups and people the setting names (did.policy_requestable_databases).
+--
+--   policy_requests.kind          'app' | 'database'
+--   policy_requests.changes       what the administrator changed against what was asked, on approval:
+--                                 [{"field": "privileges", "from": "SELECT,UPDATE", "to": "SELECT"}, ...]
+--   policy_requests.valid_until   NULL: approved "until revoked" (the administrator said so explicitly)
+--   policy_requests.grant_id      the approved access grant (did.db_access_requests) the approval wrote,
+--                                 so the requester's own account / elevation needs no second approval
+--
+-- Numbered 130, following 129_db_access_log_application.sql. Safe to run repeatedly.
+
+ALTER TABLE did.policy_requests DROP CONSTRAINT IF EXISTS policy_requests_kind_check;
+ALTER TABLE did.policy_requests ADD CONSTRAINT policy_requests_kind_check CHECK (kind IN ('app', 'database'));
+
+ALTER TABLE did.policy_requests ADD COLUMN IF NOT EXISTS changes jsonb;
+ALTER TABLE did.policy_requests ADD COLUMN IF NOT EXISTS grant_id uuid;
+-- The CHECK (valid_until > valid_from) holds for NULL.
+ALTER TABLE did.policy_requests ALTER COLUMN valid_until DROP NOT NULL;
+
+-- One pending database request per person per database (Create checks it; this is the index it reads).
+CREATE INDEX IF NOT EXISTS policy_requests_pending_database
+    ON did.policy_requests (org_id, requester_id, lower(spec->>'host'), lower(spec->>'engine'), lower(spec->>'database'))
+    WHERE status = 'pending' AND kind = 'database';
+
+CREATE TABLE IF NOT EXISTS did.policy_requestable_databases (
+    id            uuid        PRIMARY KEY,
+    org_id        integer     NOT NULL,
+    tenant_id     integer     NOT NULL,
+    host          text        NOT NULL,
+    engine        text        NOT NULL CHECK (engine IN ('postgres', 'mysql')),
+    database      text        NOT NULL,
+    enabled       boolean     NOT NULL DEFAULT true,
+    -- who may ask: directory group names (nested membership, as database policies' iam_groups)
+    -- and people by email; neither names nobody
+    groups        jsonb       NOT NULL DEFAULT '[]',
+    people        jsonb       NOT NULL DEFAULT '[]',
+    max_days      integer     NOT NULL DEFAULT 7 CHECK (max_days BETWEEN 1 AND 90),
+    -- what a person may ask for themselves; an administrator may approve more
+    privileges    jsonb       NOT NULL DEFAULT '["SELECT"]',
+    allow_shared  boolean     NOT NULL DEFAULT false,
+    roles         jsonb       NOT NULL DEFAULT '[]',
+    allow_elevate boolean     NOT NULL DEFAULT false,
+    updated_by    text,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS policy_requestable_databases_target
+    ON did.policy_requestable_databases (org_id, lower(host), engine, lower(database));
+
+-- An approved policy request's grant (dbvault.RecordRequestGrant) starts at the request's window,
+-- which may be later than the approval: nothing is provisioned for it, and it lets nobody in, before
+-- starts_at. NULL (every other grant): from its approval.
+ALTER TABLE did.db_access_requests ADD COLUMN IF NOT EXISTS starts_at timestamptz;
+
+-- ----------------------------------------------------------------------------
+-- 131_db_recordings_archive.sql
+-- ----------------------------------------------------------------------------
+
+-- 131: database session recordings move to the organisation's bucket (docs/DB-SESSION-RECORDING.md,
+-- "Archive to a bucket").
+--
+-- A recorded session's statements live in did.db_session_statements while it is recent. Once it
+-- has closed and is older than the organisation's hot window, the archiver (dbvault
+-- recording_archive.go) writes them to the bucket the organisation set up for SSH recordings
+-- (did.recording_storage, 029) as one gzipped JSON-lines file, checks it landed, records where it
+-- is on the recording -- then, and only then, deletes the statements. The recording row stays: the
+-- console lists and opens it as before, reading the file from the bucket.
+--
+--   storage_backend / storage_bucket / storage_object   where the file is (s3 or gcs)
+--   storage_sha256 / storage_bytes                      checked on every read: a changed file is refused
+--   archived_at                                          when it moved
+--   archive_attempts / archive_error / archive_next_at  a bucket that is down delays, never loses
+--
+-- did.recording_storage.db_recording_hot_days: how long statements stay in AuthNull first (default
+-- 7; 0 = as soon as the session has closed).
+--
+-- Lives in each org's database. Numbered 131. Safe to run repeatedly.
+
+DO $$
+BEGIN
+    IF to_regclass('did.db_session_recordings') IS NOT NULL THEN
+        ALTER TABLE did.db_session_recordings
+            ADD COLUMN IF NOT EXISTS storage_backend  text,
+            ADD COLUMN IF NOT EXISTS storage_bucket   text,
+            ADD COLUMN IF NOT EXISTS storage_object   text,
+            ADD COLUMN IF NOT EXISTS storage_sha256   text,
+            ADD COLUMN IF NOT EXISTS storage_bytes    bigint,
+            ADD COLUMN IF NOT EXISTS archived_at      timestamptz,
+            ADD COLUMN IF NOT EXISTS archive_attempts integer NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS archive_error    text,
+            ADD COLUMN IF NOT EXISTS archive_next_at  timestamptz;
+        CREATE INDEX IF NOT EXISTS db_session_recordings_to_archive
+            ON did.db_session_recordings (org_id, last_at) WHERE storage_backend IS NULL;
+    END IF;
+    IF to_regclass('did.recording_storage') IS NOT NULL THEN
+        ALTER TABLE did.recording_storage
+            ADD COLUMN IF NOT EXISTS db_recording_hot_days integer NOT NULL DEFAULT 7;
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'recording_storage_db_hot_days') THEN
+            ALTER TABLE did.recording_storage ADD CONSTRAINT recording_storage_db_hot_days
+                CHECK (db_recording_hot_days BETWEEN 0 AND 365);
+        END IF;
+    END IF;
+END $$;
+
+-- ----------------------------------------------------------------------------
+-- 132_ad_computers.sql
+-- ----------------------------------------------------------------------------
+
+-- AD computers, synced by the DC sensor (objectCategory=computer): the machines of a directory,
+-- for policies, the resource registry and posture. One row per computer object, keyed by its
+-- objectGUID within the directory, which survives a rename. A computer that disappears from AD is
+-- marked Removed, never deleted. Idempotent: applied to every database with a did schema.
+
+CREATE TABLE IF NOT EXISTS did.ad_computers (
+    id            serial      PRIMARY KEY,
+    domain_id     integer     NOT NULL,           -- did.active_directories.id
+    tenant_id     integer,
+    org_id        integer,
+    object_guid   text        NOT NULL,
+    name          text        NOT NULL DEFAULT '', -- sAMAccountName without the trailing $
+    dns_host_name text        NOT NULL DEFAULT '',
+    os            text        NOT NULL DEFAULT '',
+    os_version    text        NOT NULL DEFAULT '',
+    dn            text        NOT NULL DEFAULT '',
+    ou            text        NOT NULL DEFAULT '',
+    enabled       boolean     NOT NULL DEFAULT true,
+    last_logon    timestamptz,
+    status        text        NOT NULL DEFAULT 'Active' CHECK (status IN ('Active', 'Removed')),
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    updated_at    timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ad_computers_domain_guid ON did.ad_computers (domain_id, lower(object_guid));
+CREATE INDEX IF NOT EXISTS ad_computers_tenant ON did.ad_computers (tenant_id, status);
+
+-- ----------------------------------------------------------------------------
+-- 133_resource_group_members.sql
+-- ----------------------------------------------------------------------------
+
+-- Groups across every kind of resource. A site, group or tag (did.epm_server_group, migration 098)
+-- held only servers (did.epm_server_group_mapping, which the SSH policy engine and its grant sync
+-- read). This holds the other kinds -- databases, network devices, applications, AD computers --
+-- in the same groups, so "the Dubai site" or "tag: pci" can name a database or a firewall too.
+-- Servers stay in epm_server_group_mapping. resource_id is the id in the resource's own table, as
+-- text (internal/resources). Idempotent: applied to every database with a did schema.
+
+CREATE TABLE IF NOT EXISTS did.resource_group_members (
+    group_id      integer     NOT NULL REFERENCES did.epm_server_group (id) ON DELETE CASCADE,
+    resource_type text        NOT NULL CHECK (resource_type IN ('database', 'network_device', 'app', 'computer')),
+    resource_id   text        NOT NULL,
+    created_by    integer,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (group_id, resource_type, resource_id)
+);
+
+CREATE INDEX IF NOT EXISTS resource_group_members_resource ON did.resource_group_members (resource_type, resource_id);
 
 --
 -- PostgreSQL database dump complete
