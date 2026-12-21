@@ -52,8 +52,16 @@ CREATE TABLE IF NOT EXISTS did.gateway_jobs (
     created_at       timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS gateway_jobs_one_open
-    ON did.gateway_jobs (org_id, endpoint_id, kind) WHERE status IN ('queued', 'claimed');
+-- 024_ssh_grants.sql replaces this index with one per account. This file is replayed on every
+-- boot, so once 024 has run, re-creating the old index here fails whenever two accounts on one
+-- endpoint have open jobs: only create it while the newer one doesn't exist yet.
+DO $$
+BEGIN
+  IF to_regclass('did.gateway_jobs_one_open_per_account') IS NULL THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS gateway_jobs_one_open
+        ON did.gateway_jobs (org_id, endpoint_id, kind) WHERE status IN ('queued', 'claimed');
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS gateway_jobs_for_gateway
     ON did.gateway_jobs (org_id, jump_server_id, status, created_at);

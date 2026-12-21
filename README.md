@@ -193,9 +193,13 @@ versions did not expect (a CHECK list must keep every value ever written).
 New migrations reach existing databases on the next `up`; no tenant is re-created and no data is
 touched.
 
-1. Replace `db-init/` with the new bundle's (it is mounted from this directory, not the image).
-2. `docker compose pull && docker compose up -d`.
-3. `docker compose logs did-schema-init` must end without an error. It stops at the first failing
+1. Back up the databases: `docker compose exec -T postgres sh -c 'pg_dumpall -U "$POSTGRES_USER"' |
+   gzip > authnull-backup-$(date +%F).sql.gz`. A migration can widen a CHECK list; once rows use the new
+   values, an older `db-init/` fails on replay, so going back means restoring this backup, not
+   only the old files.
+2. Replace `db-init/` with the new bundle's (it is mounted from this directory, not the image).
+3. `docker compose pull && docker compose up -d`.
+4. `docker compose logs did-schema-init` must end without an error. It stops at the first failing
    migration and `authnull-service` does not start until it succeeds; the last
    `migrations: NNN -> <db>` line names the one that failed.
 
@@ -213,8 +217,8 @@ A column added by hand (`did.aaa_device_settings.push_only`) can stay: the migra
 
 | Component | Version |
 | --- | --- |
-| This bundle's migrations | 001 to 133, from authnull-service `on-prem` @ `bbd5a254` |
-| `authnull-service:1.0.0` | built 2026-12-18 from `on-prem` @ `bbd5a254`, `sha256:f090fbdbc02e1e81a32cc2629655408115446fd9f8e4f502050d67ef0e896825` |
+| This bundle's migrations | 001 to 137, from authnull-service `on-prem` @ `519a801c` |
+| `authnull-service:1.0.0` | built 2026-12-21 from `on-prem` @ `519a801c`, `sha256:6bcbff8c905658f53339c001b9240f5bdbd4905822396b205f51884ce317bd04` |
 | authnull-aaa (RADIUS/TACACS+ server) | radius-bridge `radius-doauthnv4` @ `8ed1ad3`, published 2026-12-18 (windows-endpoint `radius` @ `bbb17e5`) |
 
 The `1.0.0` tag is rebuilt in place, so a later pull can bring a newer image than these migrations.

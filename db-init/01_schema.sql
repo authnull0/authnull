@@ -9525,8 +9525,17 @@ CREATE TABLE IF NOT EXISTS did.gateway_credentials (
     revoked_at     timestamptz
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS gateway_credentials_one_active
-    ON did.gateway_credentials (org_id, jump_server_id) WHERE revoked_at IS NULL;
+-- 100_gateway_credential_component.sql replaces this index with one per component (a gateway's
+-- sshproxy and rdpgw each hold a live credential). This file is replayed on every boot, so once
+-- 100 has run, re-creating the old index here fails on any gateway with both: only create it
+-- while the newer one doesn't exist yet.
+DO $$
+BEGIN
+  IF to_regclass('did.gateway_credentials_one_active_per_component') IS NULL THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS gateway_credentials_one_active
+        ON did.gateway_credentials (org_id, jump_server_id) WHERE revoked_at IS NULL;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS did.gateway_tokens (
     token_hash     text        PRIMARY KEY,
@@ -9679,8 +9688,16 @@ CREATE TABLE IF NOT EXISTS did.gateway_jobs (
     created_at       timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS gateway_jobs_one_open
-    ON did.gateway_jobs (org_id, endpoint_id, kind) WHERE status IN ('queued', 'claimed');
+-- 024_ssh_grants.sql replaces this index with one per account. This file is replayed on every
+-- boot, so once 024 has run, re-creating the old index here fails whenever two accounts on one
+-- endpoint have open jobs: only create it while the newer one doesn't exist yet.
+DO $$
+BEGIN
+  IF to_regclass('did.gateway_jobs_one_open_per_account') IS NULL THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS gateway_jobs_one_open
+        ON did.gateway_jobs (org_id, endpoint_id, kind) WHERE status IN ('queued', 'claimed');
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS gateway_jobs_for_gateway
     ON did.gateway_jobs (org_id, jump_server_id, status, created_at);
@@ -10564,7 +10581,11 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 097: an AuthNull user's device password, as its NT hash (AuthNull AAA MS-CHAPv2).
                     'network_device_password',
                     -- 128: an org's key signing database service-account access tokens.
-                    'db_token_signing_key'));
+                    'db_token_signing_key',
+                    -- 136: a network device's admin login for SSH sessions through a gateway (PAM).
+                    'network_device_login',
+                    -- 137: an enrolled AD account's password, current and staged.
+                    'ad_password', 'ad_password_staged'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check
@@ -14076,6 +14097,258 @@ CREATE TABLE IF NOT EXISTS did.resource_group_members (
 );
 
 CREATE INDEX IF NOT EXISTS resource_group_members_resource ON did.resource_group_members (resource_type, resource_id);
+
+-- ----------------------------------------------------------------------------
+-- 134_people_lifecycle.sql
+-- ----------------------------------------------------------------------------
+
+-- Lifecycle state for every person (did.users), whatever their source: the Okta model agreed on
+-- 2026-12-18 (docs: "User lifecycle and groups -- design").
+--
+--   staged       known (a directory brought them in), no invite sent
+--   pending      invited, not yet accepted
+--   active       can sign in; access decided by policy
+--   suspended    an admin's block: refused on every channel before any policy; reversible
+--   deactivated  offboarded (a directory leaver, or an admin): refused, access taken away
+--   deleted      gone from the console; the row stays for audit
+--
+-- did.users.status (free text) is still read and written by older code: sign-in accepts only
+-- active/approved (pkg/userstatus), directory sync writes Active/Inactive, org approval writes
+-- approved, the platform-users filter counts pending. A trigger keeps the two in step, so that code
+-- needs no change:
+--   - writing lifecycle_state sets status only when it disagrees (a value's casing is kept):
+--     staged/pending -> pending (cannot sign in), active -> Active (active/approved kept),
+--     suspended/deactivated/deleted -> Inactive;
+--   - writing status active/approved activates a staged, pending or deactivated person, never a
+--     suspended one (a directory re-enabling an account must not undo an AuthNull admin's block);
+--   - writing status inactive deactivates, unless the person is suspended or deleted;
+--   - a new row without a state takes it from its status (inactive -> deactivated, pending ->
+--     pending, anything else -> active).
+--
+-- Idempotent: applied to every database with a did schema.
+
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS lifecycle_state  text;
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS suspended_at     timestamptz;
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS suspended_by     integer;
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS suspended_reason text;
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS deactivated_at   timestamptz;
+ALTER TABLE did.users ADD COLUMN IF NOT EXISTS deleted_at       timestamptz;
+
+UPDATE did.users
+   SET lifecycle_state = CASE lower(trim(coalesce(status, ''))) WHEN 'inactive' THEN 'deactivated' WHEN 'pending' THEN 'pending' ELSE 'active' END
+ WHERE lifecycle_state IS NULL;
+
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'users_lifecycle_state_check') THEN
+        ALTER TABLE did.users ADD CONSTRAINT users_lifecycle_state_check
+            CHECK (lifecycle_state IN ('staged', 'pending', 'active', 'suspended', 'deactivated', 'deleted'));
+    END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION did.users_lifecycle_sync() RETURNS trigger AS $$
+DECLARE
+    st text := lower(trim(coalesce(NEW.status, '')));
+BEGIN
+    IF TG_OP = 'INSERT' THEN
+        IF NEW.lifecycle_state IS NULL THEN
+            NEW.lifecycle_state := CASE st WHEN 'inactive' THEN 'deactivated' WHEN 'pending' THEN 'pending' ELSE 'active' END;
+        END IF;
+    ELSIF NEW.lifecycle_state IS DISTINCT FROM OLD.lifecycle_state THEN
+        NULL; -- the state was written: status follows below
+    ELSIF st IS DISTINCT FROM lower(trim(coalesce(OLD.status, ''))) THEN
+        IF st = 'inactive' THEN
+            IF OLD.lifecycle_state NOT IN ('suspended', 'deleted') THEN
+                NEW.lifecycle_state := 'deactivated';
+            END IF;
+        ELSIF st IN ('active', 'approved') AND OLD.lifecycle_state IN ('staged', 'pending', 'deactivated') THEN
+            NEW.lifecycle_state := 'active';
+        END IF;
+    END IF;
+    -- status is only rewritten when it disagrees, so a value's casing (Active / active) is kept.
+    st := lower(trim(coalesce(NEW.status, '')));
+    IF NEW.lifecycle_state IN ('staged', 'pending') THEN
+        IF st <> 'pending' THEN NEW.status := 'pending'; END IF;
+    ELSIF NEW.lifecycle_state = 'active' THEN
+        IF st NOT IN ('active', 'approved') THEN NEW.status := 'Active'; END IF;
+    ELSIF st <> 'inactive' THEN
+        NEW.status := 'Inactive';
+    END IF;
+    IF NEW.lifecycle_state = 'deactivated' AND NEW.deactivated_at IS NULL THEN
+        NEW.deactivated_at := now();
+    ELSIF NEW.lifecycle_state IN ('staged', 'pending', 'active') THEN
+        NEW.deactivated_at := NULL;
+    END IF;
+    IF NEW.lifecycle_state <> 'suspended' THEN
+        NEW.suspended_at := NULL; NEW.suspended_by := NULL; NEW.suspended_reason := NULL;
+    END IF;
+    RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS users_lifecycle_sync ON did.users;
+CREATE TRIGGER users_lifecycle_sync BEFORE INSERT OR UPDATE ON did.users
+    FOR EACH ROW EXECUTE FUNCTION did.users_lifecycle_sync();
+
+CREATE INDEX IF NOT EXISTS users_lifecycle_state ON did.users (lifecycle_state);
+
+-- ----------------------------------------------------------------------------
+-- 135_authnull_groups.sql
+-- ----------------------------------------------------------------------------
+
+-- AuthNull groups: groups of people from any source, managed in AuthNull (design: "User lifecycle
+-- and groups"). A customer with no directory has no other groups; one with AD uses them beside
+-- the directory's (what AD does not model: "PAM approvers", "NOC on-call", contractors).
+--
+-- Policies name an AuthNull group by id (policy_json <channel>.authnullGroups), never by name, so
+-- an AuthNull group and a directory group with the same name never match each other. Only an
+-- active person gets access through a group (did.users.lifecycle_state, migration 134).
+--
+-- Idempotent: applied to every database with a did schema.
+
+CREATE TABLE IF NOT EXISTS did.authnull_groups (
+    id          serial      PRIMARY KEY,
+    tenant_id   integer     NOT NULL,
+    name        text        NOT NULL CHECK (btrim(name) <> ''),
+    description text        NOT NULL DEFAULT '',
+    created_by  integer,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    updated_at  timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS authnull_groups_tenant_name ON did.authnull_groups (tenant_id, lower(btrim(name)));
+
+CREATE TABLE IF NOT EXISTS did.authnull_group_members (
+    group_id integer     NOT NULL REFERENCES did.authnull_groups (id) ON DELETE CASCADE,
+    user_id  integer     NOT NULL REFERENCES did.users (user_id) ON DELETE CASCADE,
+    added_by integer,
+    added_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (group_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS authnull_group_members_user ON did.authnull_group_members (user_id);
+
+-- ----------------------------------------------------------------------------
+-- 136_network_device_ssh.sql
+-- ----------------------------------------------------------------------------
+
+-- SSH to network devices through the PAM gateway (sshproxy). A switch or router cannot be enrolled
+-- like an endpoint (no setup script, no sudo), so it gets no did.epm_machines row: the console's
+-- network device names the gateway that reaches it, the address users type, and the admin account the
+-- gateway logs in as. That account's password is a vault secret (kind network_device_login, added to
+-- vault_secrets_kind_check in 042_admin_account.sql), released to that gateway once per approved
+-- session. Users still type  account@host@gateway  and an SSH policy naming the host decides.
+--
+-- Idempotent: applied to every database with a did schema.
+
+CREATE TABLE IF NOT EXISTS did.network_device_ssh (
+    device_id       uuid PRIMARY KEY REFERENCES did.network_devices(id) ON DELETE CASCADE,
+    org_id          integer NOT NULL,
+    tenant_id       integer NOT NULL,
+    jump_server_id  integer NOT NULL,
+    host            text    NOT NULL,  -- management address users connect to (IP or DNS name)
+    account         text    NOT NULL,  -- the admin login the gateway uses on the device
+    vault_secret_id uuid,
+    updated_by      integer,
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS network_device_ssh_gateway ON did.network_device_ssh (jump_server_id);
+
+-- ----------------------------------------------------------------------------
+-- 137_ad_managed_accounts.sql
+-- ----------------------------------------------------------------------------
+
+-- 137: AD privileged-account passwords managed in the vault (design: "AD privileged-account vaulting
+-- and rotation", 15 Dec 2026).
+--
+-- An administrator enrols an AD account (Administrator, break-glass, shared admin accounts). AuthNull
+-- then owns its password: it generates one, keeps it in the vault (did.vault_secrets, kinds
+-- ad_password and ad_password_staged -- the kind list is owned by 042), and the DC sensor of the
+-- account's domain resets it in AD. Staged first, promoted once the sensor reports the reset, so AD
+-- never holds a password the vault does not.
+--
+-- An account is (org, directory, objectGUID): ad_domain_id is did.active_directories.id, the
+-- directory the sensor credential names (did.ad_sensor_credentials.ad_domain_id). The objectGUID
+-- survives a rename; sam_account_name is what the sensor resets, refreshed from did.ad_users.
+--
+-- Lives in each org's database. Replayed on every start: IF NOT EXISTS.
+
+CREATE TABLE IF NOT EXISTS did.ad_managed_accounts (
+    org_id                  integer     NOT NULL,
+    tenant_id               integer     NOT NULL,
+    ad_domain_id            integer     NOT NULL,
+    object_guid             text        NOT NULL,
+    sam_account_name        text        NOT NULL,
+    enabled                 boolean     NOT NULL DEFAULT true,
+    status                  text        NOT NULL DEFAULT 'pending'
+                            CONSTRAINT ad_managed_accounts_status CHECK (status IN ('pending', 'active', 'rotating', 'failed')),
+    interval_days           integer     NOT NULL DEFAULT 30 CONSTRAINT ad_managed_accounts_interval CHECK (interval_days BETWEEN 1 AND 365),
+    rerotate_after_minutes  integer     NOT NULL DEFAULT 60 CONSTRAINT ad_managed_accounts_rerotate CHECK (rerotate_after_minutes BETWEEN 5 AND 1440),
+    rotated_at              timestamptz,
+    next_due_at             timestamptz NOT NULL DEFAULT now(),
+    rerotate_at             timestamptz,
+    last_job_id             uuid,
+    failures                integer     NOT NULL DEFAULT 0,
+    detail                  text,
+    created_by              integer,
+    created_at              timestamptz NOT NULL DEFAULT now(),
+    updated_by              integer,
+    updated_at              timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, ad_domain_id, object_guid)
+);
+
+CREATE INDEX IF NOT EXISTS ad_managed_accounts_due
+    ON did.ad_managed_accounts (org_id, ad_domain_id, next_due_at) WHERE enabled;
+
+-- The DC sensor's queue, modelled on did.db_agent_jobs (076). claimed_by is the sensor credential
+-- (did.ad_sensor_credentials.id) holding the claim; the staged password is released only to it,
+-- while lease_until is in the future.
+CREATE TABLE IF NOT EXISTS did.ad_sensor_jobs (
+    id               uuid        PRIMARY KEY,
+    org_id           integer     NOT NULL,
+    tenant_id        integer     NOT NULL,
+    ad_domain_id     integer     NOT NULL,
+    object_guid      text        NOT NULL,
+    kind             text        NOT NULL CONSTRAINT ad_sensor_jobs_kind CHECK (kind IN ('rotate_password')),
+    status           text        NOT NULL DEFAULT 'queued'
+                     CONSTRAINT ad_sensor_jobs_status CHECK (status IN ('queued', 'claimed', 'done', 'failed', 'cancelled')),
+    claimed_by       integer,
+    lease_until      timestamptz,
+    staged_secret_id uuid,
+    attempts         integer     NOT NULL DEFAULT 0,
+    error            text,
+    created_by       integer,
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    finished_at      timestamptz
+);
+
+-- At most one open job per account: a second "rotate now" joins the first.
+CREATE UNIQUE INDEX IF NOT EXISTS ad_sensor_jobs_one_open
+    ON did.ad_sensor_jobs (org_id, ad_domain_id, object_guid) WHERE status IN ('queued', 'claimed');
+CREATE INDEX IF NOT EXISTS ad_sensor_jobs_queue
+    ON did.ad_sensor_jobs (org_id, ad_domain_id, created_at) WHERE status = 'queued';
+
+-- Checkouts: an administrator asks, approves a push on their own phone, is shown the password once,
+-- and the account is rotated again rerotate_after_minutes later -- or at once on check-in.
+CREATE TABLE IF NOT EXISTS did.ad_password_checkouts (
+    id            uuid        PRIMARY KEY,
+    org_id        integer     NOT NULL,
+    tenant_id     integer     NOT NULL,
+    ad_domain_id  integer     NOT NULL,
+    object_guid   text        NOT NULL,
+    user_id       integer     NOT NULL,
+    email         text        NOT NULL,
+    challenge_id  integer     NOT NULL,
+    client_ip     text,
+    status        text        NOT NULL DEFAULT 'pending'
+                  CONSTRAINT ad_password_checkouts_status CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'shown', 'checked_in')),
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    resolved_at   timestamptz,
+    checked_in_at timestamptz
+);
+
+CREATE INDEX IF NOT EXISTS ad_password_checkouts_account
+    ON did.ad_password_checkouts (org_id, ad_domain_id, object_guid, created_at DESC);
 
 --
 -- PostgreSQL database dump complete

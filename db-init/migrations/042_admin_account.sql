@@ -41,7 +41,11 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 097: an AuthNull user's device password, as its NT hash (AuthNull AAA MS-CHAPv2).
                     'network_device_password',
                     -- 128: an org's key signing database service-account access tokens.
-                    'db_token_signing_key'));
+                    'db_token_signing_key',
+                    -- 136: a network device's admin login for SSH sessions through a gateway (PAM).
+                    'network_device_login',
+                    -- 137: an enrolled AD account's password, current and staged.
+                    'ad_password', 'ad_password_staged'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check

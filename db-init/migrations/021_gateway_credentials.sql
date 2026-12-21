@@ -43,8 +43,17 @@ CREATE TABLE IF NOT EXISTS did.gateway_credentials (
     revoked_at     timestamptz
 );
 
-CREATE UNIQUE INDEX IF NOT EXISTS gateway_credentials_one_active
-    ON did.gateway_credentials (org_id, jump_server_id) WHERE revoked_at IS NULL;
+-- 100_gateway_credential_component.sql replaces this index with one per component (a gateway's
+-- sshproxy and rdpgw each hold a live credential). This file is replayed on every boot, so once
+-- 100 has run, re-creating the old index here fails on any gateway with both: only create it
+-- while the newer one doesn't exist yet.
+DO $$
+BEGIN
+  IF to_regclass('did.gateway_credentials_one_active_per_component') IS NULL THEN
+    CREATE UNIQUE INDEX IF NOT EXISTS gateway_credentials_one_active
+        ON did.gateway_credentials (org_id, jump_server_id) WHERE revoked_at IS NULL;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS did.gateway_tokens (
     token_hash     text        PRIMARY KEY,
