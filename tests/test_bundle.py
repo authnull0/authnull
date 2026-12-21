@@ -153,7 +153,8 @@ class DbInitTest(unittest.TestCase):
         self.assertEqual(missing, [], "not in db-init/01_schema.sql: run scripts/regen-schema.sh")
 
     def test_the_newest_migrations_ship(self):
-        for want in ("097_radius_authnull_passwords.sql", "132_ad_computers.sql", "133_resource_group_members.sql"):
+        for want in ("097_radius_authnull_passwords.sql", "133_resource_group_members.sql", "134_people_lifecycle.sql",
+                     "135_authnull_groups.sql", "136_network_device_ssh.sql", "137_ad_managed_accounts.sql"):
             self.assertIn(want, self.migrations())
 
     def test_job_kinds_replay_after_an_elevation(self):
