@@ -108,6 +108,25 @@ class CallerAuth(unittest.TestCase):
         self.assertRegex(text, r"(?m)^AUTHN_REQUIRE_CALLER_AUTH=(false)?$")
 
 
+class RiskHold(unittest.TestCase):
+    """Refused pushes raise a person's risk. With AUTHN_RISK_HOLD_HIGH=true high risk stays until an
+    administrator resets it, and a policy with a risk condition then keeps the person out. The bundle
+    ships it off: risk is logged and alerted on, and clears by itself an hour after the last refused
+    push, so nobody is locked out by default. An administrator turns it on deliberately."""
+
+    def test_the_setting_reaches_authn_service_off(self):
+        env = load_compose()["services"]["authn-service"].get("environment") or {}
+        self.assertIn("AUTHN_RISK_HOLD_HIGH", env)
+        self.assertEqual(env["AUTHN_RISK_HOLD_HIGH"], "${AUTHN_RISK_HOLD_HIGH:-false}",
+                         "off unless .env turns it on")
+
+    def test_env_ships_it_off_and_says_what_on_does(self):
+        with open(os.path.join(HERE, ".env")) as f:
+            text = f.read()
+        self.assertRegex(text, r"(?m)^AUTHN_RISK_HOLD_HIGH=false$")
+        self.assertIn("until an administrator resets it", text)
+
+
 class Recordings(unittest.TestCase):
     """Database session recordings: how long they stay, and moving them to the organisation's bucket
     (authnull-service recording_archive.go, migration 131). The settings must reach authnull-service,
