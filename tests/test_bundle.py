@@ -108,6 +108,34 @@ class CallerAuth(unittest.TestCase):
         self.assertRegex(text, r"(?m)^AUTHN_REQUIRE_CALLER_AUTH=(false)?$")
 
 
+class Smtp(unittest.TestCase):
+    """On-prem, whoever installs is the customer's administrator: organisation signup needs no emailed
+    link (ORG_SIGNUP_EMAIL_VERIFICATION=false), and the mail server is optional. When there is one,
+    host and port are enough for a relay that takes mail from the server without a login; a sender
+    address, a login and a certificate exception are optional."""
+
+    def env(self):
+        return load_compose()["services"]["authnull-service"].get("environment") or {}
+
+    def test_signup_needs_no_email_by_default(self):
+        self.assertEqual(self.env().get("ORG_SIGNUP_EMAIL_VERIFICATION"), "${ORG_SIGNUP_EMAIL_VERIFICATION:-false}")
+        with open(os.path.join(HERE, ".env")) as f:
+            self.assertRegex(f.read(), r"(?m)^ORG_SIGNUP_EMAIL_VERIFICATION=false$")
+
+    def test_smtp_settings_reach_authnull_service(self):
+        env = self.env()
+        for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_FROM", "SMTP_PASSWORD", "SMTP_USERNAME", "SMTP_TLS_SKIP_VERIFY"):
+            self.assertIn(k, env)
+
+    def test_smtp_is_not_required(self):
+        with open(os.path.join(HERE, ".env")) as f:
+            text = f.read()
+        for k in ("SMTP_HOST", "SMTP_PORT", "SMTP_FROM", "SMTP_PASSWORD"):
+            m = re.search(r"(?m)^# (.*)\n%s=" % k, text)
+            self.assertTrue(m, k)
+            self.assertNotIn("[REQUIRED]", m.group(1), "%s is not required" % k)
+
+
 class Recordings(unittest.TestCase):
     """Database session recordings: how long they stay, and moving them to the organisation's bucket
     (authnull-service recording_archive.go, migration 131). The settings must reach authnull-service,
