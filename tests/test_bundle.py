@@ -131,6 +131,18 @@ class Recordings(unittest.TestCase):
 
 
 
+class ServiceAccountAutoRotation(unittest.TestCase):
+    """A team login's secret can rotate itself on schedule (migration 139); the rotated secret waits
+    in the vault under a new kind, which migration 042's constraint must allow."""
+
+    def test_migration_ships(self):
+        self.assertIn("139_service_account_auto_rotation.sql", os.listdir(os.path.join(HERE, "db-init", "migrations")))
+
+    def test_vault_kind_allowed(self):
+        with open(os.path.join(HERE, "db-init", "migrations", "042_admin_account.sql")) as f:
+            self.assertIn("'service_account_secret_pending'", f.read())
+
+
 class DbInitTest(unittest.TestCase):
     """The migrations a fresh install and an upgrade get. A customer's db-init was older than the
     authnull-service image it ran (no 097: push_only, aaa_password_failures), and an old 078/079
