@@ -131,6 +131,19 @@ class Recordings(unittest.TestCase):
 
 
 
+class DesktopSessions(unittest.TestCase):
+    """How long a person's pgAdmin/DBeaver/psql password lasts. An administrator sets it in the console
+    (migration 138); until then the install's default, which compose must pass to authnull-service."""
+
+    def test_migration_ships(self):
+        self.assertIn("138_desktop_session_lifetime.sql", os.listdir(os.path.join(HERE, "db-init", "migrations")))
+
+    def test_defaults_reach_authnull_service(self):
+        env = load_compose()["services"]["authnull-service"].get("environment") or {}
+        self.assertEqual(env.get("DB_DESKTOP_SESSION_MAX_HOURS"), "${DB_DESKTOP_SESSION_MAX_HOURS:-8}")
+        self.assertEqual(env.get("DB_DESKTOP_SESSION_IDLE_MINUTES"), "${DB_DESKTOP_SESSION_IDLE_MINUTES:-30}")
+
+
 class DbInitTest(unittest.TestCase):
     """The migrations a fresh install and an upgrade get. A customer's db-init was older than the
     authnull-service image it ran (no 097: push_only, aaa_password_failures), and an old 078/079
