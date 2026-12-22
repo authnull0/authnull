@@ -131,6 +131,18 @@ class Recordings(unittest.TestCase):
 
 
 
+class PermissionCheck(unittest.TestCase):
+    """"Check database permissions" is an agent job (kind check_permissions, allowed by 092) whose
+    report is kept on the job (migration 140)."""
+
+    def test_migration_ships(self):
+        self.assertIn("140_db_permission_check.sql", os.listdir(os.path.join(HERE, "db-init", "migrations")))
+
+    def test_job_kind_allowed(self):
+        with open(os.path.join(HERE, "db-init", "migrations", "092_db_elevation.sql")) as f:
+            self.assertIn("'check_permissions'", f.read())
+
+
 class DbInitTest(unittest.TestCase):
     """The migrations a fresh install and an upgrade get. A customer's db-init was older than the
     authnull-service image it ran (no 097: push_only, aaa_password_failures), and an old 078/079
