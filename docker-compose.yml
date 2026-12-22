@@ -410,6 +410,9 @@ services:
       SMTP_PORT: ${SMTP_PORT}
       SMTP_FROM: ${SMTP_FROM}
       SMTP_PASSWORD: ${SMTP_PASSWORD}
+      # How long a desktop session's password lasts until an administrator sets it in the console.
+      DB_DESKTOP_SESSION_MAX_HOURS: ${DB_DESKTOP_SESSION_MAX_HOURS:-8}
+      DB_DESKTOP_SESSION_IDLE_MINUTES: ${DB_DESKTOP_SESSION_IDLE_MINUTES:-30}
       ROOT_URL: ${ROOT_URL}
       SSC_BASE_URL: ${SSC_BASE_URL}
       AUTHNULL_LOGOUT_URL: ${AUTHNULL_LOGOUT_URL}
