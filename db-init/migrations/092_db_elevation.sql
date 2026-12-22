@@ -55,4 +55,6 @@ CREATE INDEX IF NOT EXISTS db_elevations_request ON did.db_elevations (org_id, r
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
     CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
-                    'elevate', 'unelevate'));
+                    'elevate', 'unelevate',
+                    -- 140: "Check database permissions".
+                    'check_permissions'));
