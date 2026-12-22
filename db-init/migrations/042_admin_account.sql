@@ -45,7 +45,9 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 136: a network device's admin login for SSH sessions through a gateway (PAM).
                     'network_device_login',
                     -- 137: an enrolled AD account's password, current and staged.
-                    'ad_password', 'ad_password_staged'));
+                    'ad_password', 'ad_password_staged',
+                    -- 139: a service account's automatically rotated secret, until an administrator collects it.
+                    'service_account_secret_pending'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check
