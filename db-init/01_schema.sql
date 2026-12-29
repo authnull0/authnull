@@ -10585,13 +10585,21 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 136: a network device's admin login for SSH sessions through a gateway (PAM).
                     'network_device_login',
                     -- 137: an enrolled AD account's password, current and staged.
-                    'ad_password', 'ad_password_staged'));
+                    'ad_password', 'ad_password_staged',
+                    -- 139: a service account's automatically rotated secret, until an administrator collects it.
+                    'service_account_secret_pending',
+                    -- 149: the admin credential a rotation of the endpoint's admin account is about to set.
+                    'admin_credential_staged'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check
     CHECK (kind IN ('scan_accounts', 'rotate_credential', 'revoke_credential', 'decommission',
                     'grant_sudo', 'revoke_sudo', 'rotate_password', 'temp_user_add', 'temp_user_del',
-                    'managed_account_add', 'managed_account_del', 'bootstrap'));
+                    'managed_account_add', 'managed_account_del', 'bootstrap',
+                    -- 145: a Windows endpoint's local Administrators and Remote Desktop Users members.
+                    'read_local_groups',
+                    -- 149: a new password for the Windows endpoint's admin account itself.
+                    'rotate_admin_password'));
 
 -- ----------------------------------------------------------------------------
 -- 043_local_users.sql
@@ -12066,7 +12074,7 @@ ALTER TABLE did.db_agent_jobs ADD COLUMN IF NOT EXISTS payload jsonb;
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
     CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
-                    'elevate', 'unelevate'));
+                    'elevate', 'unelevate', 'check_permissions'));
 -- (All kinds, also those added later: migrations replay on every start, and a narrower list here
 -- would fail against rows of a later kind.)
 
@@ -12115,7 +12123,7 @@ CREATE INDEX IF NOT EXISTS db_policy_roles_tenant ON did.db_policy_roles (org_id
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
     CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
-                    'elevate', 'unelevate'));
+                    'elevate', 'unelevate', 'check_permissions'));
 -- Every kind, those added later (092) included: migrations replay on every start, and a database
 -- that has run an elevation has 'elevate'/'unelevate' rows a narrower list would reject.
 
@@ -12733,7 +12741,9 @@ CREATE INDEX IF NOT EXISTS db_elevations_request ON did.db_elevations (org_id, r
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
     CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
-                    'elevate', 'unelevate'));
+                    'elevate', 'unelevate',
+                    -- 140: "Check database permissions".
+                    'check_permissions'));
 
 -- ----------------------------------------------------------------------------
 -- 093_decision_id_links.sql
@@ -14349,6 +14359,389 @@ CREATE TABLE IF NOT EXISTS did.ad_password_checkouts (
 
 CREATE INDEX IF NOT EXISTS ad_password_checkouts_account
     ON did.ad_password_checkouts (org_id, ad_domain_id, object_guid, created_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 138_desktop_session_lifetime.sql
+-- ----------------------------------------------------------------------------
+
+-- How long a person's desktop-tool session lasts (pgAdmin, DBeaver, psql: internal/database/dbdesktop),
+-- set by an administrator in the console (Database -> Settings). NULL: the install's default
+-- (DB_DESKTOP_SESSION_MAX_HOURS, 8 h; DB_DESKTOP_SESSION_IDLE_MINUTES, 30 min).
+--   desktop_session_max_hours     the session ends this long after it starts: 1 h to a year
+--   desktop_session_idle_minutes  ... or after this long without a login; 0 = no idle limit
+ALTER TABLE did.database_access_settings
+    ADD COLUMN IF NOT EXISTS desktop_session_max_hours integer
+        CONSTRAINT database_access_settings_desktop_max CHECK (desktop_session_max_hours BETWEEN 1 AND 8760),
+    ADD COLUMN IF NOT EXISTS desktop_session_idle_minutes integer
+        CONSTRAINT database_access_settings_desktop_idle CHECK (desktop_session_idle_minutes BETWEEN 0 AND 525600);
+
+-- ----------------------------------------------------------------------------
+-- 139_service_account_auto_rotation.sql
+-- ----------------------------------------------------------------------------
+
+-- A team login (a service account with a static secret, handed to a team lead) can change its secret
+-- by itself on its schedule (secret_max_age_days), and tell its owner and team before (internal/
+-- database/dbsecurity/autorotate.go).
+--   auto_rotate          change the static secret when it is due, rather than only remind
+--   notify_days_before   email the owner and team address this many days before it is due; 0 = no notice
+--   notice_sent_for      the rotated_at the notice was sent for (so it is sent once per secret)
+--   pending_secret_id    the vault secret holding an automatically rotated secret until an
+--                        administrator collects it, once (kind service_account_secret_pending)
+ALTER TABLE did.db_service_accounts
+    ADD COLUMN IF NOT EXISTS auto_rotate boolean NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS notify_days_before integer NOT NULL DEFAULT 5
+        CONSTRAINT db_service_accounts_notify_days CHECK (notify_days_before BETWEEN 0 AND 90),
+    ADD COLUMN IF NOT EXISTS notice_sent_for timestamptz,
+    ADD COLUMN IF NOT EXISTS pending_secret_id uuid;
+
+-- ----------------------------------------------------------------------------
+-- 140_db_permission_check.sql
+-- ----------------------------------------------------------------------------
+
+-- "Check database permissions" (internal/database/dbvault/permcheck.go): an agent job of kind
+-- check_permissions (added to the kinds in 092) whose answer is a report of what the agent's login
+-- may and may not do on the database server, kept on the job.
+ALTER TABLE did.db_agent_jobs ADD COLUMN IF NOT EXISTS report jsonb;
+CREATE INDEX IF NOT EXISTS db_agent_jobs_checks ON did.db_agent_jobs (org_id, db_host_id, created_at DESC)
+    WHERE kind = 'check_permissions';
+
+-- ----------------------------------------------------------------------------
+-- 141_rdp_ad_accounts.sql
+-- ----------------------------------------------------------------------------
+
+-- 141: RDP sessions as a vaulted AD account (design: "AD privileged accounts through the PAM gateway",
+-- 22 Dec 2026, phase 1).
+--
+-- A session names either a local account vaulted for its server (account_password, as before) or an
+-- AD account enrolled in Privileged accounts (ad_password, migration 137), by directory and objectGUID.
+-- The gateway logs on with the AD password, which AuthNull releases only for a server in the
+-- account's own directory, and rotates after the last session using it ends.
+--
+-- Idempotent: applied to every database with a did schema.
+
+-- The AD directory a server belongs to (did.active_directories.id); null for a workgroup server.
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS ad_domain_id integer;
+
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS account_kind text NOT NULL DEFAULT 'local';
+ALTER TABLE did.rdp_sessions DROP CONSTRAINT IF EXISTS rdp_sessions_account_kind;
+ALTER TABLE did.rdp_sessions ADD CONSTRAINT rdp_sessions_account_kind CHECK (account_kind IN ('local', 'ad'));
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS ad_domain_id integer;
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS object_guid text;
+-- What rdpgw reported after logging on: confirmed, or the reason it failed.
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS logon_confirmed_at timestamptz;
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS logon_error text;
+
+CREATE INDEX IF NOT EXISTS rdp_sessions_ad_account
+    ON did.rdp_sessions (org_id, ad_domain_id, object_guid) WHERE account_kind = 'ad';
+
+-- AD rejected the vaulted password: the account was changed outside AuthNull. Sessions are refused
+-- until an administrator rotates it (the DC sensor then sets a password the vault holds).
+ALTER TABLE did.ad_managed_accounts DROP CONSTRAINT IF EXISTS ad_managed_accounts_status;
+ALTER TABLE did.ad_managed_accounts ADD CONSTRAINT ad_managed_accounts_status
+    CHECK (status IN ('pending', 'active', 'rotating', 'failed', 'out_of_sync'));
+
+-- The directory's NetBIOS name (AUTHNULL), for showing AUTHNULL\Administrator.
+ALTER TABLE did.active_directories ADD COLUMN IF NOT EXISTS netbios_name text;
+
+-- ----------------------------------------------------------------------------
+-- 142_app_approvals.sql
+-- ----------------------------------------------------------------------------
+
+-- 142: approvals another application asks for (internal/appapproval, docs/APPROVALS-API.md).
+--
+-- An application registered in AuthNull asks a named person a question of its own -- "Build Kimi K3
+-- for about $42?" -- and the person answers in AuthNull Authenticator, any time until it expires.
+-- idp_app_approvers is who an administrator lets each application ask; nobody until they say so.
+-- app_approvals is every request and its answer, kept as the record of who approved what. The
+-- question on each approver's phone is a did.ad_mfa_challenges row with gateway_id
+-- 'approval:<app_approvals.id>', answered with the phone's signature like any other.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.idp_app_approvers (
+    app_id     uuid        NOT NULL REFERENCES did.idp_apps(id) ON DELETE CASCADE,
+    email      text        NOT NULL,             -- lower case
+    created_by integer,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (app_id, email)
+);
+
+-- No foreign key on app_id: the record outlives the application.
+CREATE TABLE IF NOT EXISTS did.app_approvals (
+    id          uuid        PRIMARY KEY,
+    org_id      integer     NOT NULL,
+    tenant_id   integer     NOT NULL,
+    app_id      uuid        NOT NULL,
+    app_name    text        NOT NULL,
+    request_id  text        NOT NULL,            -- the application's own id for it
+    approvers   jsonb       NOT NULL,            -- ["person@company.com"], as asked, sorted
+    push_emails jsonb       NOT NULL,            -- {"address the phone is linked under": "approver as asked"}
+    title       text        NOT NULL,
+    message     text        NOT NULL,
+    status      text        NOT NULL DEFAULT 'pending'
+                CONSTRAINT app_approvals_status
+                CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
+    decided_by  text,
+    decided_at  timestamptz,
+    client_ip   text,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    sent_at     timestamptz,                     -- null until the phones have been asked
+    expires_at  timestamptz NOT NULL,
+    -- The same request id never makes a second approval.
+    CONSTRAINT app_approvals_request UNIQUE (app_id, request_id)
+);
+
+CREATE INDEX IF NOT EXISTS app_approvals_recent ON did.app_approvals (org_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS app_approvals_by_app ON did.app_approvals (app_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS ad_mfa_challenges_approval ON did.ad_mfa_challenges (gateway_id)
+    WHERE gateway_id LIKE 'approval:%';
+
+-- ----------------------------------------------------------------------------
+-- 143_ad_group_policy.sql
+-- ----------------------------------------------------------------------------
+
+-- 143: AD Group Policy read by the DC sensor (design "AD Group Policy in AuthNull", phase 1).
+--
+-- Each full read the sensor ships (POST /ad/sensor/gpo/snapshot) is kept as it came, one JSON
+-- document (adgpo.Report): the GPOs with their settings, the links, the containers, sites, the
+-- principals and their groups, the domain's password policy and the findings. The access map is
+-- worked out from the latest read when the console asks; nothing derived is stored, so a fix to the
+-- precedence rules needs no re-read. The last 10 reads per directory are kept.
+--
+-- A report never holds a password: the sensor strips cpassword before shipping and reports its
+-- presence as a finding (G8), and the route refuses a report that still has one.
+--
+-- Lives in each org's database. Replayed on every start: IF NOT EXISTS.
+
+CREATE TABLE IF NOT EXISTS did.ad_gpo_snapshots (
+    id                  bigserial   PRIMARY KEY,
+    org_id              integer     NOT NULL,
+    ad_domain_id        integer     NOT NULL,     -- did.active_directories.id: the sensor token's
+    credential_id       integer,                  -- did.ad_sensor_credentials.id that shipped it
+    read_at             timestamptz NOT NULL,     -- when the sensor read it
+    received_at         timestamptz NOT NULL DEFAULT now(),
+    gpo_count           integer     NOT NULL,
+    principal_count     integer     NOT NULL,
+    findings            jsonb       NOT NULL DEFAULT '[]'::jsonb,
+    report              jsonb       NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ad_gpo_snapshots_latest ON did.ad_gpo_snapshots (org_id, ad_domain_id, received_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- 144_target_ad_computer.sql
+-- ----------------------------------------------------------------------------
+
+-- 144: which synced AD computer (did.ad_computers.object_guid) an RDP target is. A target added by
+-- hand under another name ("rdp-lab" for WIN-BE31O3LFJB4) cannot be matched by name; the Group
+-- Policy access map (internal/ad/grouppolicy) needs to know which computer it is. Set by
+-- /instances/fromADComputer and /instances/linkComputer. Lives in each org's database. Replayed on
+-- every start: IF NOT EXISTS.
+
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS ad_computer_guid text;
+
+-- ----------------------------------------------------------------------------
+-- 145_server_local_groups.sql
+-- ----------------------------------------------------------------------------
+
+-- 145: who is in a Windows endpoint's local Administrators and Remote Desktop Users groups, as the
+-- gateway last read them over WinRM with the endpoint's admin account (gateway job
+-- read_local_groups; its kind is listed in 042). The Group Policy access map
+-- (internal/ad/grouppolicy) uses a recent read as the members set on the server itself, outside
+-- Group Policy, which the DC cannot see.
+--
+-- One row per endpoint: the last good read (groups: group SID -> [{sid, name}]) and, when the
+-- latest attempt failed, why. Lives in each org's database. Replayed on every start: IF NOT EXISTS.
+
+CREATE TABLE IF NOT EXISTS did.server_local_groups (
+    org_id       integer     NOT NULL,
+    endpoint_id  bigint      NOT NULL,
+    read_at      timestamptz,
+    groups       jsonb,
+    error        text,
+    error_at     timestamptz,
+    PRIMARY KEY (org_id, endpoint_id)
+);
+
+-- ----------------------------------------------------------------------------
+-- 146_pam_account_access.sql
+-- ----------------------------------------------------------------------------
+
+-- 146: who may use a privileged account (design "Windows PAM -- System Design" P1, and its spec
+-- "AD privileged accounts -- check-out permissions v2", 28 Dec 2026).
+--
+-- A vaulted account -- a server's local account (did.password_accounts / vault account_password)
+-- or an enrolled AD account (did.ad_managed_accounts / vault ad_password) -- is named by its
+-- account key: 'local:<endpoint id>:<account>' (the name as vaulted) or 'ad:<directory id>:<objectGUID>'
+-- (the GUID in lower case).
+-- AuthNull administrators may always use every account (W6); pam_account_members adds other
+-- people, by user id or AuthNull group id. No row = the defaults: administrators only, no approval,
+-- 60 minutes -- exactly v1, so nothing changes until an administrator sets an account's access.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.pam_account_access (
+    org_id                integer     NOT NULL,
+    tenant_id             integer     NOT NULL,
+    account_key           text        NOT NULL,
+    approval_required     boolean     NOT NULL DEFAULT false,
+    require_justification boolean     NOT NULL DEFAULT false,
+    require_ticket        boolean     NOT NULL DEFAULT false,
+    max_minutes           integer     NOT NULL DEFAULT 60
+                          CONSTRAINT pam_account_access_minutes CHECK (max_minutes BETWEEN 5 AND 1440),
+    updated_by            integer,
+    updated_at            timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, account_key)
+);
+
+CREATE TABLE IF NOT EXISTS did.pam_account_members (
+    org_id      integer     NOT NULL,
+    account_key text        NOT NULL,
+    role        text        NOT NULL CONSTRAINT pam_account_members_role CHECK (role IN ('user', 'approver')),
+    subject     text        NOT NULL CONSTRAINT pam_account_members_subject CHECK (subject IN ('person', 'group')),
+    subject_id  integer     NOT NULL,
+    created_by  integer,
+    created_at  timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (org_id, account_key, role, subject, subject_id)
+);
+
+-- "Which accounts may this person (or their groups) use": the self-service list.
+CREATE INDEX IF NOT EXISTS pam_account_members_subject
+    ON did.pam_account_members (org_id, role, subject, subject_id);
+
+-- A local check-out can now be checked back in (the AD one already could).
+ALTER TABLE did.password_reveals ADD COLUMN IF NOT EXISTS checked_in_at timestamptz;
+ALTER TABLE did.password_reveals DROP CONSTRAINT IF EXISTS password_reveals_status_check;
+ALTER TABLE did.password_reveals DROP CONSTRAINT IF EXISTS password_reveals_status;
+ALTER TABLE did.password_reveals ADD CONSTRAINT password_reveals_status
+    CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'shown', 'checked_in', 'ended'));
+-- ('ended' is 147's: migrations replay on every start, and a narrower list here would fail against
+-- rows that already have it.)
+
+-- ----------------------------------------------------------------------------
+-- 147_pam_access_requests.sql
+-- ----------------------------------------------------------------------------
+
+-- 147: asking to use a privileged account, and every use's end (design "Windows PAM -- System
+-- Design" P1, PR B; spec "check-out permissions v2", rules C4-C11).
+--
+-- A person asks to use an account (local or AD, by account key as in 146) for some minutes, with a
+-- reason and a ticket when the account wants them. An account that requires approval pushes its
+-- approvers -- never the requester; the first approval approves, and the approved window runs from
+-- then for the minutes asked. Pending requests expire after 60 minutes.
+--
+-- Every use now has an end: a check-out (password_reveals for local accounts, ad_password_checkouts
+-- for AD accounts) gets ends_at when its password is shown -- its minutes, cut at its request's
+-- window. The account is rotated when the last open use ends (C8): checked in, time up, revoked by
+-- an administrator, or the person lost access. A gateway session gets the same (PR C).
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+CREATE TABLE IF NOT EXISTS did.pam_access_requests (
+    id              uuid        PRIMARY KEY,
+    org_id          integer     NOT NULL,
+    tenant_id       integer     NOT NULL,
+    account_key     text        NOT NULL,
+    requester_id    integer     NOT NULL,
+    requester_email text        NOT NULL,
+    minutes         integer     NOT NULL CONSTRAINT pam_access_requests_minutes CHECK (minutes BETWEEN 5 AND 1440),
+    justification   text,
+    ticket          text,
+    approvers       jsonb       NOT NULL DEFAULT '[]', -- the approvers' emails, as resolved at the request
+    challenges      jsonb       NOT NULL DEFAULT '[]', -- [{email, challengeId}]
+    status          text        NOT NULL DEFAULT 'pending'
+                    CONSTRAINT pam_access_requests_status CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'cancelled')),
+    decided_by      text,
+    decided_at      timestamptz,
+    decision_note   text,
+    window_ends_at  timestamptz,
+    client_ip       text,
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS pam_access_requests_pending ON did.pam_access_requests (org_id, status) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS pam_access_requests_requester ON did.pam_access_requests (org_id, requester_id, account_key, created_at DESC);
+
+-- A check-out's request, length and end. status 'ended' is a use AuthNull ended (ended_how says why);
+-- 'checked_in' is one its holder ended.
+ALTER TABLE did.password_reveals ADD COLUMN IF NOT EXISTS request_id uuid;
+ALTER TABLE did.password_reveals ADD COLUMN IF NOT EXISTS minutes integer;
+ALTER TABLE did.password_reveals ADD COLUMN IF NOT EXISTS ends_at timestamptz;
+ALTER TABLE did.password_reveals ADD COLUMN IF NOT EXISTS ended_how text;
+ALTER TABLE did.password_reveals DROP CONSTRAINT IF EXISTS password_reveals_status;
+ALTER TABLE did.password_reveals ADD CONSTRAINT password_reveals_status
+    CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'shown', 'checked_in', 'ended'));
+ALTER TABLE did.password_reveals DROP CONSTRAINT IF EXISTS password_reveals_ended_how;
+ALTER TABLE did.password_reveals ADD CONSTRAINT password_reveals_ended_how
+    CHECK (ended_how IS NULL OR ended_how IN ('checked_in', 'expired', 'revoked', 'lost_access'));
+CREATE INDEX IF NOT EXISTS password_reveals_open ON did.password_reveals (org_id, endpoint_id, account) WHERE status = 'shown';
+
+ALTER TABLE did.ad_password_checkouts ADD COLUMN IF NOT EXISTS request_id uuid;
+ALTER TABLE did.ad_password_checkouts ADD COLUMN IF NOT EXISTS minutes integer;
+ALTER TABLE did.ad_password_checkouts ADD COLUMN IF NOT EXISTS ends_at timestamptz;
+ALTER TABLE did.ad_password_checkouts ADD COLUMN IF NOT EXISTS ended_how text;
+ALTER TABLE did.ad_password_checkouts DROP CONSTRAINT IF EXISTS ad_password_checkouts_status;
+ALTER TABLE did.ad_password_checkouts ADD CONSTRAINT ad_password_checkouts_status
+    CHECK (status IN ('pending', 'approved', 'denied', 'expired', 'shown', 'checked_in', 'ended'));
+ALTER TABLE did.ad_password_checkouts DROP CONSTRAINT IF EXISTS ad_password_checkouts_ended_how;
+ALTER TABLE did.ad_password_checkouts ADD CONSTRAINT ad_password_checkouts_ended_how
+    CHECK (ended_how IS NULL OR ended_how IN ('checked_in', 'expired', 'revoked', 'lost_access'));
+CREATE INDEX IF NOT EXISTS ad_password_checkouts_open ON did.ad_password_checkouts (org_id, ad_domain_id, object_guid) WHERE status = 'shown';
+
+-- A gateway session's request and end (PR C fills them).
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS access_request_id uuid;
+ALTER TABLE did.rdp_sessions ADD COLUMN IF NOT EXISTS ends_at timestamptz;
+
+-- ----------------------------------------------------------------------------
+-- 148_mfa_prompt_names_target.sql
+-- ----------------------------------------------------------------------------
+
+-- 148: the default MFA push prompt names what is being reached (design "Windows PAM -- System
+-- Design", P13; authn-service fills $service, $server and $account).
+--
+-- Policies whose prompt is still the previous default -- nobody edited it -- move to the new one:
+--   "$username is signing in to $destination. Approve if this was you."
+--   -> "$service on $server as $account from $source. Approve if this was you."
+-- Every other prompt is the author's and is left alone. updated_at is not touched: the policy's
+-- meaning (who, what, MFA or not) is unchanged.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+UPDATE did.auth_policy_json
+   SET policy_json = jsonb_set(policy_json::jsonb, '{mfaPromptTemplate}',
+                               to_jsonb('$service on $server as $account from $source. Approve if this was you.'::text))
+ WHERE policy_json::jsonb ->> 'mfaPromptTemplate' = '$username is signing in to $destination. Approve if this was you.';
+
+-- ----------------------------------------------------------------------------
+-- 149_admin_credential_rotation.sql
+-- ----------------------------------------------------------------------------
+
+-- 149: the gateway's admin account on a Windows endpoint is rotated too (design "Windows PAM --
+-- System Design" P2; spec "P2 -- Servers and domain controllers", P2-1).
+--
+-- The local admin account an administrator gives AuthNull for WinRM (042, vault kind
+-- admin_credential) used never to change: whoever typed it still knew it. A rotate_admin_password
+-- job now changes it: the gateway stages the new password (vault kind admin_credential_staged),
+-- sets it with the old one, logs on with the new one in a fresh connection, and only then is the
+-- staged credential promoted and the old one retired. A change not yet proven leaves the endpoint
+-- 'unconfirmed' with both kept; the next job tries the staged one first, then the old.
+--
+-- The vault and job kinds are listed in 042, which owns those constraints.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_rotation_days integer;  -- null: off
+ALTER TABLE did.epm_machines DROP CONSTRAINT IF EXISTS epm_machines_admin_rotation_days;
+ALTER TABLE did.epm_machines ADD CONSTRAINT epm_machines_admin_rotation_days
+    CHECK (admin_rotation_days IS NULL OR admin_rotation_days BETWEEN 1 AND 365);
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_rotated_at timestamptz;
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_next_due_at timestamptz;
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_rotation_state text;
+ALTER TABLE did.epm_machines DROP CONSTRAINT IF EXISTS epm_machines_admin_rotation_state;
+ALTER TABLE did.epm_machines ADD CONSTRAINT epm_machines_admin_rotation_state
+    CHECK (admin_rotation_state IS NULL OR admin_rotation_state IN ('ok', 'unconfirmed', 'failed'));
+ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_rotation_detail text;
 
 --
 -- PostgreSQL database dump complete

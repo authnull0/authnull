@@ -45,10 +45,18 @@ ALTER TABLE did.vault_secrets ADD CONSTRAINT vault_secrets_kind_check
                     -- 136: a network device's admin login for SSH sessions through a gateway (PAM).
                     'network_device_login',
                     -- 137: an enrolled AD account's password, current and staged.
-                    'ad_password', 'ad_password_staged'));
+                    'ad_password', 'ad_password_staged',
+                    -- 139: a service account's automatically rotated secret, until an administrator collects it.
+                    'service_account_secret_pending',
+                    -- 149: the admin credential a rotation of the endpoint's admin account is about to set.
+                    'admin_credential_staged'));
 
 ALTER TABLE did.gateway_jobs DROP CONSTRAINT IF EXISTS gateway_jobs_kind_check;
 ALTER TABLE did.gateway_jobs ADD CONSTRAINT gateway_jobs_kind_check
     CHECK (kind IN ('scan_accounts', 'rotate_credential', 'revoke_credential', 'decommission',
                     'grant_sudo', 'revoke_sudo', 'rotate_password', 'temp_user_add', 'temp_user_del',
-                    'managed_account_add', 'managed_account_del', 'bootstrap'));
+                    'managed_account_add', 'managed_account_del', 'bootstrap',
+                    -- 145: a Windows endpoint's local Administrators and Remote Desktop Users members.
+                    'read_local_groups',
+                    -- 149: a new password for the Windows endpoint's admin account itself.
+                    'rotate_admin_password'));

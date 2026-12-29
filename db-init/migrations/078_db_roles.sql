@@ -45,6 +45,6 @@ ALTER TABLE did.db_agent_jobs ADD COLUMN IF NOT EXISTS payload jsonb;
 ALTER TABLE did.db_agent_jobs DROP CONSTRAINT IF EXISTS db_agent_jobs_kind;
 ALTER TABLE did.db_agent_jobs ADD CONSTRAINT db_agent_jobs_kind
     CHECK (kind IN ('rotate_password', 'apply_role', 'drop_role', 'apply_policy_role', 'drop_policy_role',
-                    'elevate', 'unelevate'));
+                    'elevate', 'unelevate', 'check_permissions'));
 -- (All kinds, also those added later: migrations replay on every start, and a narrower list here
 -- would fail against rows of a later kind.)
