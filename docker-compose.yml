@@ -344,8 +344,18 @@ services:
       # A person whose risk turns high (repeated refused pushes) stays high until an administrator
       # resets it, and the administrators get a Security alert. "false": it clears after an hour.
       AUTHN_RISK_HOLD_HIGH: ${AUTHN_RISK_HOLD_HIGH:-true}
+      # authn-service sends the RADIUS and login pushes itself, so it needs the Firebase key, as
+      # authnull-service does, and this install's own address: without one, a push names
+      # https://app.authnull.com and the phone app silently drops it.
+      FCM_SERVICE_ACCOUNT_JSON: ${FCM_SERVICE_ACCOUNT_JSON}
+      FCM_PROJECT_ID: ${FCM_PROJECT_ID}
+      API_BASE_URL: ${API_BASE_URL}
+      SYSTEM_URL: ${SYSTEM_URL}
+      CLIENT_URL: ${CLIENT_URL}
     volumes:
       - auth-log-volume:/logs
+      # The same key file authnull-service mounts (see the note there).
+      - ./secrets/fcm-service-account.json:/run/secrets/fcm-service-account.json:ro
     networks:
       - authnull
 
@@ -410,6 +420,9 @@ services:
       SMTP_PORT: ${SMTP_PORT}
       SMTP_FROM: ${SMTP_FROM}
       SMTP_PASSWORD: ${SMTP_PASSWORD}
+      # How long a desktop session's password lasts until an administrator sets it in the console.
+      DB_DESKTOP_SESSION_MAX_HOURS: ${DB_DESKTOP_SESSION_MAX_HOURS:-8}
+      DB_DESKTOP_SESSION_IDLE_MINUTES: ${DB_DESKTOP_SESSION_IDLE_MINUTES:-30}
       ROOT_URL: ${ROOT_URL}
       SSC_BASE_URL: ${SSC_BASE_URL}
       AUTHNULL_LOGOUT_URL: ${AUTHNULL_LOGOUT_URL}

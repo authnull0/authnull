@@ -131,6 +131,27 @@ class Recordings(unittest.TestCase):
 
 
 
+class Push(unittest.TestCase):
+    """authn-service sends the RADIUS and login pushes. Without the Firebase key it sends none, and
+    without this install's address the push names app.authnull.com and the phone app drops it."""
+
+    def test_key_and_address_reach_authn_service(self):
+        svc = load_compose()["services"]["authn-service"]
+        env = svc.get("environment") or {}
+        for name in ("FCM_SERVICE_ACCOUNT_JSON", "FCM_PROJECT_ID", "API_BASE_URL", "SYSTEM_URL", "CLIENT_URL"):
+            self.assertEqual(env.get(name), "${%s}" % name)
+        self.assertIn("./secrets/fcm-service-account.json:/run/secrets/fcm-service-account.json:ro", svc["volumes"])
+
+
+class DesktopSessions(unittest.TestCase):
+    """How long a person's pgAdmin/DBeaver/psql password lasts until an administrator sets it (138)."""
+
+    def test_defaults_reach_authnull_service(self):
+        env = load_compose()["services"]["authnull-service"].get("environment") or {}
+        self.assertEqual(env.get("DB_DESKTOP_SESSION_MAX_HOURS"), "${DB_DESKTOP_SESSION_MAX_HOURS:-8}")
+        self.assertEqual(env.get("DB_DESKTOP_SESSION_IDLE_MINUTES"), "${DB_DESKTOP_SESSION_IDLE_MINUTES:-30}")
+
+
 class DbInitTest(unittest.TestCase):
     """The migrations a fresh install and an upgrade get. A customer's db-init was older than the
     authnull-service image it ran (no 097: push_only, aaa_password_failures), and an old 078/079
@@ -154,7 +175,8 @@ class DbInitTest(unittest.TestCase):
 
     def test_the_newest_migrations_ship(self):
         for want in ("097_radius_authnull_passwords.sql", "133_resource_group_members.sql", "134_people_lifecycle.sql",
-                     "135_authnull_groups.sql", "136_network_device_ssh.sql", "137_ad_managed_accounts.sql"):
+                     "135_authnull_groups.sql", "136_network_device_ssh.sql", "137_ad_managed_accounts.sql",
+                     "142_app_approvals.sql", "147_pam_access_requests.sql", "149_admin_credential_rotation.sql"):
             self.assertIn(want, self.migrations())
 
     def test_job_kinds_replay_after_an_elevation(self):
@@ -163,6 +185,11 @@ class DbInitTest(unittest.TestCase):
                 sql = f.read()
             self.assertIn("'elevate'", sql, name)
             self.assertIn("'unelevate'", sql, name)
+            self.assertIn("'check_permissions'", sql, name)
+
+    def test_checkout_statuses_replay_after_one_ended(self):
+        with open(os.path.join(HERE, "db-init", "migrations", "146_pam_account_access.sql")) as f:
+            self.assertIn("'checked_in', 'ended'))", f.read())
 
 if __name__ == "__main__":
     unittest.main()

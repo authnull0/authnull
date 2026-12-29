@@ -217,8 +217,9 @@ A column added by hand (`did.aaa_device_settings.push_only`) can stay: the migra
 
 | Component | Version |
 | --- | --- |
-| This bundle's migrations | 001 to 137, from authnull-service `on-prem` @ `519a801c` |
-| `authnull-service:1.0.0` | built 2026-12-21 from `on-prem` @ `519a801c`, `sha256:6bcbff8c905658f53339c001b9240f5bdbd4905822396b205f51884ce317bd04` |
+| This bundle's migrations | 001 to 149, from authnull-service `on-prem` @ `4330e3e8` (078, 079 and 146 also list the values later migrations add, so they replay) |
+| `authnull-service:1.0.0` | built 2026-12-29, `sha256:30ffd6ae5b132f2f5b40ac4a480bbcefb0f74310fde81016ac2d3a3b918f6eaf` |
+| `authn-service:2.0.0` | built 2026-12-28, `sha256:1faaf4b8bdd957fd20af13371a39fe8274427a2b010bd19ab28277e619bf5932`. Needed with migration 148: it fills in the new push prompt |
 | authnull-aaa (RADIUS/TACACS+ server) | radius-bridge `radius-doauthnv4` @ `8ed1ad3`, published 2026-12-18 (windows-endpoint `radius` @ `bbb17e5`) |
 
 The `1.0.0` tag is rebuilt in place, so a later pull can bring a newer image than these migrations.
