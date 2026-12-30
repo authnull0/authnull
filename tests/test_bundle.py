@@ -176,7 +176,8 @@ class DbInitTest(unittest.TestCase):
     def test_the_newest_migrations_ship(self):
         for want in ("097_radius_authnull_passwords.sql", "133_resource_group_members.sql", "134_people_lifecycle.sql",
                      "135_authnull_groups.sql", "136_network_device_ssh.sql", "137_ad_managed_accounts.sql",
-                     "142_app_approvals.sql", "147_pam_access_requests.sql", "149_admin_credential_rotation.sql"):
+                     "142_app_approvals.sql", "147_pam_access_requests.sql", "149_admin_credential_rotation.sql",
+                     "150_dsrm_sync.sql", "151_kdc_addresses.sql", "152_gateway_only.sql"):
             self.assertIn(want, self.migrations())
 
     def test_job_kinds_replay_after_an_elevation(self):
@@ -190,6 +191,12 @@ class DbInitTest(unittest.TestCase):
     def test_checkout_statuses_replay_after_one_ended(self):
         with open(os.path.join(HERE, "db-init", "migrations", "146_pam_account_access.sql")) as f:
             self.assertIn("'checked_in', 'ended'))", f.read())
+
+    def test_one_open_job_index_is_150s(self):
+        # 150 replaces 137's one-open-job index with one per kind and DC; 137 runs first on every
+        # replay, so recreating the old index there would block a DC's sync behind a rotation.
+        with open(os.path.join(HERE, "db-init", "migrations", "137_ad_managed_accounts.sql")) as f:
+            self.assertNotIn("CREATE UNIQUE INDEX IF NOT EXISTS ad_sensor_jobs_one_open\n", f.read())
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,9 +62,9 @@ CREATE TABLE IF NOT EXISTS did.ad_sensor_jobs (
     finished_at      timestamptz
 );
 
--- At most one open job per account: a second "rotate now" joins the first.
-CREATE UNIQUE INDEX IF NOT EXISTS ad_sensor_jobs_one_open
-    ON did.ad_sensor_jobs (org_id, ad_domain_id, object_guid) WHERE status IN ('queued', 'claimed');
+-- At most one open job per account: the index is owned by 150_dsrm_sync.sql (one per account, kind
+-- and DC), which drops the one this file used to create. Every migration is replayed on each boot,
+-- so this file must not create it again.
 CREATE INDEX IF NOT EXISTS ad_sensor_jobs_queue
     ON did.ad_sensor_jobs (org_id, ad_domain_id, created_at) WHERE status = 'queued';
 

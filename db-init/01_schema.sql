@@ -14332,9 +14332,9 @@ CREATE TABLE IF NOT EXISTS did.ad_sensor_jobs (
     finished_at      timestamptz
 );
 
--- At most one open job per account: a second "rotate now" joins the first.
-CREATE UNIQUE INDEX IF NOT EXISTS ad_sensor_jobs_one_open
-    ON did.ad_sensor_jobs (org_id, ad_domain_id, object_guid) WHERE status IN ('queued', 'claimed');
+-- At most one open job per account: the index is owned by 150_dsrm_sync.sql (one per account, kind
+-- and DC), which drops the one this file used to create. Every migration is replayed on each boot,
+-- so this file must not create it again.
 CREATE INDEX IF NOT EXISTS ad_sensor_jobs_queue
     ON did.ad_sensor_jobs (org_id, ad_domain_id, created_at) WHERE status = 'queued';
 
@@ -14742,6 +14742,88 @@ ALTER TABLE did.epm_machines DROP CONSTRAINT IF EXISTS epm_machines_admin_rotati
 ALTER TABLE did.epm_machines ADD CONSTRAINT epm_machines_admin_rotation_state
     CHECK (admin_rotation_state IS NULL OR admin_rotation_state IN ('ok', 'unconfirmed', 'failed'));
 ALTER TABLE did.epm_machines ADD COLUMN IF NOT EXISTS admin_rotation_detail text;
+
+-- ----------------------------------------------------------------------------
+-- 150_dsrm_sync.sql
+-- ----------------------------------------------------------------------------
+
+-- 150: each DC's DSRM password, synced from one domain account AuthNull rotates (design "Windows
+-- PAM -- System Design" P2; spec "P2 -- Servers and domain controllers", P2-4).
+--
+-- An administrator creates one disabled domain account per directory and enrols it, marked as the
+-- directory's DSRM source. After every rotation of it, each DC of the directory gets a sync_dsrm
+-- job: its own DC sensor runs `ntdsutil "set dsrm password" "sync from domain account <name>"`,
+-- verified on the lab DC (Windows Server 2022, as SYSTEM, from a disabled account, 29 Dec 2026).
+-- Checking the DSRM password out is checking that account out (P1), approval required by default.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.ad_managed_accounts ADD COLUMN IF NOT EXISTS dsrm_source boolean NOT NULL DEFAULT false;
+CREATE UNIQUE INDEX IF NOT EXISTS ad_managed_accounts_one_dsrm_source
+    ON did.ad_managed_accounts (org_id, ad_domain_id) WHERE dsrm_source;
+
+-- A sync job names the DC (its computer name, upper case) whose sensor runs it.
+ALTER TABLE did.ad_sensor_jobs ADD COLUMN IF NOT EXISTS target_host text;
+ALTER TABLE did.ad_sensor_jobs DROP CONSTRAINT IF EXISTS ad_sensor_jobs_kind;
+ALTER TABLE did.ad_sensor_jobs ADD CONSTRAINT ad_sensor_jobs_kind CHECK (kind IN ('rotate_password', 'sync_dsrm'));
+-- One open job per account, kind and DC: a rotation still joins an open rotation; a DC's sync
+-- joins its own open sync; neither holds the other back.
+DROP INDEX IF EXISTS did.ad_sensor_jobs_one_open;
+CREATE UNIQUE INDEX IF NOT EXISTS ad_sensor_jobs_one_open_kind
+    ON did.ad_sensor_jobs (org_id, ad_domain_id, object_guid, kind, coalesce(target_host, '')) WHERE status IN ('queued', 'claimed');
+
+-- Each DC's last sync, or why it failed.
+CREATE TABLE IF NOT EXISTS did.ad_dsrm_sync (
+    org_id       integer     NOT NULL,
+    ad_domain_id integer     NOT NULL,
+    dc_host      text        NOT NULL, -- the DC's computer name, upper case
+    object_guid  text        NOT NULL, -- the DSRM source it was synced from
+    synced_at    timestamptz,
+    error        text,
+    error_at     timestamptz,
+    PRIMARY KEY (org_id, ad_domain_id, dc_host)
+);
+
+-- ----------------------------------------------------------------------------
+-- 151_kdc_addresses.sql
+-- ----------------------------------------------------------------------------
+
+-- 151: the KDCs a gateway reaches for each directory (spec "P3 -- Gateway Kerberos logon", K3).
+--
+-- rdpgw logs on to a domain-joined server with Kerberos when it knows the directory's realm and a
+-- KDC it can reach. KDC addresses come from this per-directory setting first, then from the
+-- addresses of targets linked to the directory's domain controllers. A directory with neither is
+-- left out of the gateway's Kerberos config, so its servers keep using NTLM.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.active_directories ADD COLUMN IF NOT EXISTS kdc_addresses text[] NOT NULL DEFAULT '{}';
+ALTER TABLE did.active_directories ADD COLUMN IF NOT EXISTS kdc_addresses_updated_by integer;
+ALTER TABLE did.active_directories ADD COLUMN IF NOT EXISTS kdc_addresses_updated_at timestamptz;
+
+-- ----------------------------------------------------------------------------
+-- 152_gateway_only.sql
+-- ----------------------------------------------------------------------------
+
+-- 152: "Gateway only" server groups (spec "P4 -- Gateway only", G2).
+--
+-- A server group set to report or enforce gets one managed AD sign-in policy
+-- (policy_template_type 'gateway_only', policy_scope 'server_group:<id>') that blocks Kerberos
+-- service tickets for its servers' Remote Desktop, WinRM, file sharing, WMI and SSH unless they
+-- are asked for from a gateway's source address. Exempt accounts (break-glass) are left out of it.
+--
+-- A gateway's source addresses are what servers and DCs see it connect from: its private,
+-- public and last-seen addresses, plus source_addresses an admin sets for NAT.
+--
+-- Lives in each org's database. Replayed on every start: idempotent.
+
+ALTER TABLE did.epm_server_group ADD COLUMN IF NOT EXISTS gateway_only text NOT NULL DEFAULT 'off';
+ALTER TABLE did.epm_server_group DROP CONSTRAINT IF EXISTS epm_server_group_gateway_only;
+ALTER TABLE did.epm_server_group ADD CONSTRAINT epm_server_group_gateway_only
+    CHECK (gateway_only IN ('off', 'report', 'enforce'));
+ALTER TABLE did.epm_server_group ADD COLUMN IF NOT EXISTS gateway_only_exempt text[] NOT NULL DEFAULT '{}';
+
+ALTER TABLE did.jump_server ADD COLUMN IF NOT EXISTS source_addresses text[] NOT NULL DEFAULT '{}';
 
 --
 -- PostgreSQL database dump complete
